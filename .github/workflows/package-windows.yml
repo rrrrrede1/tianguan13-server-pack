@@ -242,6 +242,12 @@ jobs:
           if ("$env:TG_LOBBY_DEBUG" -eq 'true') { $extra = @('-Diagnostics'); Write-Host '大厅诊断已开启（会写 TG-DIAG 日志 + data/tg_lobby_debug.html）' }
           ./pack/scripts/patch-lobby.ps1 -SrcDir src @extra
 
+      # ---------- 4.6 修上游编译错误（不改上游仓库） ----------
+      # 2026-12-19 上游两次提交让 tgstation.dme 在 BYOND 516.1689 下编不过
+      # （living.dm 的 #ifdef DMRUN 少了 #else；view_variables.dm 对未标注类型的
+      #   cached 做 QDELETED → gc_destroyed undefined var）。详见脚本内注释。
+      - name: Patch upstream compile errors
+        run: ./pack/scripts/patch-compile.ps1 -SrcDir src
       # ---------- 5. 编译 DM（-DCBT 由 build.ts 负责；顺带下 cutter + python） ----------
       - name: Compile DM
         shell: pwsh
@@ -580,6 +586,7 @@ jobs:
             TianGuan13-Source-*.zip
             SHA256SUMS.txt
           fail_on_unmatched_files: true
+
       # ---------- 11. 清理旧版本：只保留最近 5 条（刚发的那条永远保留）----------
       # 上游一天能推几十个提交，每个提交一条版本，页面会很快堆满，所以发完就裁。
       # 这里是收尾工作，任何失败都只告警，不让已经成功的发布变红。

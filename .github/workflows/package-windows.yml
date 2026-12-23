@@ -30,6 +30,10 @@ on:
         required: false
         type: boolean
         default: false
+      byond_version:
+        description: 'BYOND 版本覆盖，如 516.1690（留空 = 用 dependencies.sh，并至少抬到 516.1690）'
+        required: false
+        default: ''
       server_name:
         description: '服务器显示名（写进 config.txt 的 SERVERNAME）'
         required: false
@@ -104,12 +108,29 @@ jobs:
       - name: Read pinned versions
         id: deps
         shell: bash
+        env:
+          BYOND_OVERRIDE: ${{ inputs.byond_version }}
         run: |
           set -euo pipefail
           # dependencies.sh 是版本唯一来源
           BYOND_MAJOR=$(grep -E '^export BYOND_MAJOR=' src/dependencies.sh | cut -d= -f2)
           BYOND_MINOR=$(grep -E '^export BYOND_MINOR=' src/dependencies.sh | cut -d= -f2)
           BUN_VERSION=$(grep -E '^export BUN_VERSION=' src/dependencies.sh | cut -d= -f2)
+
+          # 手动覆盖（测试用）
+          if [ -n "${BYOND_OVERRIDE:-}" ]; then
+            echo "BYOND 版本被手动覆盖为 $BYOND_OVERRIDE（dependencies.sh 里是 $BYOND_MAJOR.$BYOND_MINOR）"
+            BYOND_MAJOR="${BYOND_OVERRIDE%%.*}"
+            BYOND_MINOR="${BYOND_OVERRIDE##*.}"
+          fi
+
+          # 编译器下限：516.1690 修了"全局/静态变量超过 64K 时变量 ID 变无效"的 bug。
+          # 上游仍钉着 516.1689，代码量增长后（2026-12-23）就会撞出
+          # "banned_edits: invalid variable" 这种假错误，所以在这里抬到下限。
+          if [ "$BYOND_MAJOR" = "516" ] && [ "$BYOND_MINOR" -lt 1690 ]; then
+            echo "NOTE: dependencies.sh 钉的是 $BYOND_MAJOR.$BYOND_MINOR，抬到 516.1690（64K 变量阈值 bug 修复）"
+            BYOND_MINOR=1690
+          fi
           echo "byond_major=$BYOND_MAJOR" >> "$GITHUB_OUTPUT"
           echo "byond=$BYOND_MAJOR.$BYOND_MINOR" >> "$GITHUB_OUTPUT"
           echo "bun=$BUN_VERSION" >> "$GITHUB_OUTPUT"

@@ -19,6 +19,8 @@
 #      DM 无法在编译期解析该成员 → "undefined var"。
 #      修法：`isdatum(cached)` 已保证是 datum，直接把检查写成 cached:gc_destroyed
 #      （`:` 是 DM 的动态成员访问，跳过编译期类型检查）。
+#      如果上游/分支已经给 cached 标注了 /datum 并保留 QDELETED(cached)，
+#      脚本直接 skip，不再改写成 `:`。
 #
 # 两个补丁都幂等；上游修复后模式匹配不到，脚本会打印 skip 而不是失败。
 #
@@ -55,7 +57,9 @@ if ($t -match 'if\(1\)\s*\r?\n#endif') {
 
 # ---------- 2. view_variables.dm：未标注类型的 cached.gc_destroyed ----------
 $t2 = [IO.File]::ReadAllText($vv, [Text.Encoding]::UTF8)
-if ($t2 -match 'cached:gc_destroyed') {
+if ($t2 -match 'var/datum/cached\s*=\s*vv_refs\[dmrun_vv_lookup_ref\]') {
+  Write-Host '  [skip] view_variables.dm 已把 cached 标注为 /datum'
+} elseif ($t2 -match 'cached:gc_destroyed') {
   Write-Host '  [skip] view_variables.dm 已改用 cached:gc_destroyed'
 } else {
   $pat2 = '(?m)^(\s*)if\(isdatum\(cached\) && QDELETED\(cached\)\)'
@@ -78,7 +82,7 @@ $vAfter = [IO.File]::ReadAllText($vv, [Text.Encoding]::UTF8)
 if ($lAfter -match '(?m)^#ifdef DMRUN\r?\n\s*if\(emit_bump_signals\)\r?\n#endif') {
   throw '自检失败：living.dm 的 #ifdef DMRUN 仍没有 #else 分支'
 }
-if ($vAfter -match '(?m)^\s*if\(isdatum\(cached\) && QDELETED\(cached\)\)') {
+if (($vAfter -match '(?m)^\s*if\(isdatum\(cached\) && QDELETED\(cached\)\)') -and ($vAfter -notmatch 'var/datum/cached\s*=\s*vv_refs\[dmrun_vv_lookup_ref\]')) {
   throw '自检失败：view_variables.dm 里仍有未标注类型的 QDELETED(cached)'
 }
 Write-Host '  [verify] 编译补丁自检通过'

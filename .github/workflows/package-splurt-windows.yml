@@ -1,0 +1,664 @@
+name: Package Windows server (SPLURT)
+
+# 事件触发：只用 workflow_dispatch（手动给 commit/tag/branch）。
+# 这是给 SPLURT 私服复用同一套打包逻辑的独立工作流，不影响 package-windows.yml。
+#
+# 设计前提（与 package-windows.yml 相同）：
+# - 构建必须跑在 Windows runner：用 Windows 版 BYOND 的 dm.exe/dreamdaemon.exe，
+#   仓库里自带的 rust_g.dll / dreamluau.dll / auxlua.dll 也只能在 Windows 上用。
+# - DM 编译必须带 -DCBT 且在 .dme 之前（build.ts 已正确处理，别绕过它手敲 dm.exe）。
+# - tgui 必须单独构建（tgui/public 源码里只有 4 个模板文件，构建后才 16 项）。
+# - biome-install 只服务 lint，但它是 tgui 目标的硬依赖 → 这里绕过它直接跑 tgui 脚本。
+# - deploy.sh 只拷 sound/runtime，而 rust_g 算音频时长要读磁盘上的 ogg
+#   → 额外镜像 src 里所有 sound/ 目录（否则 ambience 会刷 runtime）。
+# - BYOND 版本从 dependencies.sh 读，别硬编码；byond.com 会 429，要重试+缓存。
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: '要打包的 commit / tag / branch（源码仓库 sernseek/S.P.L.U.R.T-tg）'
+        required: true
+        default: 'master'
+      release_tag:
+        description: '发布成 Release 用的 tag（留空 = 只上传 Artifact；裁剪只处理 splurt-*）'
+        required: false
+        default: ''
+      byond_version:
+        description: 'BYOND 版本覆盖，如 516.1693（留空 = 用 dependencies.sh，并至少抬到 516.1693）'
+        required: false
+        default: ''
+      server_name:
+        description: '服务器显示名（写进 config.txt 的 SERVERNAME）'
+        required: false
+        default: 'SPLURT 中文测试服'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: package-splurt-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPO: sernseek/S.P.L.U.R.T-tg
+  OUT_DIR: out/SPLURT_Server
+
+jobs:
+  package:
+    name: Build & package (windows)
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      # ---------- 1. 取源码（浅克隆：历史 3.5GB，必须 depth=1） ----------
+      - name: Resolve source ref
+        id: src
+        shell: bash
+        env:
+          REQ_REF: ${{ github.event.client_payload.sha || inputs.ref || 'master' }}
+        run: |
+          # 注意：这里刻意不用 "curl | grep -m1 | cut" 这种管道 —— grep -m1 提前退出会
+          # 让 curl 收到 SIGPIPE 而以 (23) 失败，在 pipefail 下整步直接中止（已实测）
+          set -uo pipefail
+          ref="$REQ_REF"
+          if [[ "$ref" =~ ^[0-9a-f]{7,39}$ ]]; then
+            json=$(curl -sS --max-time 25 -H 'Accept: application/vnd.github+json' \
+                     "https://api.github.com/repos/${SOURCE_REPO}/commits/$ref")
+            if [[ "$json" =~ \"sha\"[[:space:]]*:[[:space:]]*\"([0-9a-f]{40})\" ]]; then
+              full="${BASH_REMATCH[1]}"
+              echo "short sha '$ref' -> '$full'"
+              ref="$full"
+            else
+              echo "::error::cannot resolve ref '$ref' (HTTP response below)"
+              printf '%s\n' "${json:0:400}"
+              exit 1
+            fi
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "source ref = $ref"
+
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          # 注意：tag 触发时 github.ref_name 是**本仓库**的 tag 名，在源码仓库里不存在
+          # → 源码 ref 由上面的 Resolve 步骤决定（dispatch 带 sha > 手动输入 > main）
+          ref: ${{ steps.src.outputs.ref }}
+          fetch-depth: 1
+          path: src
+
+      - name: Checkout packaging repo
+        uses: actions/checkout@v4
+        with:
+          path: pack
+          fetch-depth: 1
+
+      - name: Read pinned versions
+        id: deps
+        shell: bash
+        env:
+          BYOND_OVERRIDE: ${{ inputs.byond_version }}
+        run: |
+          set -euo pipefail
+          # dependencies.sh 是版本唯一来源
+          BYOND_MAJOR=$(grep -E '^export BYOND_MAJOR=' src/dependencies.sh | cut -d= -f2)
+          BYOND_MINOR=$(grep -E '^export BYOND_MINOR=' src/dependencies.sh | cut -d= -f2)
+          BUN_VERSION=$(grep -E '^export BUN_VERSION=' src/dependencies.sh | cut -d= -f2)
+
+          # 手动覆盖（测试用）
+          if [ -n "${BYOND_OVERRIDE:-}" ]; then
+            echo "BYOND 版本被手动覆盖为 $BYOND_OVERRIDE（dependencies.sh 里是 $BYOND_MAJOR.$BYOND_MINOR）"
+            BYOND_MAJOR="${BYOND_OVERRIDE%%.*}"
+            BYOND_MINOR="${BYOND_OVERRIDE##*.}"
+          fi
+
+          # 编译器下限 516.1693，两个原因：
+          #  1) 516.1690 修了"全局/静态变量超过 64K 时变量 ID 变无效"的 bug —— 上游仍钉 516.1689，
+          #     代码量增长后在 2026-12-23 撞出假错误 "banned_edits: invalid variable"；
+          #  2) 但 516.1690 又引入了 labeled-loop 回归（"label must be associated with a loop"），
+          #     1691/1692/1693 陆续修它，1693 是当前 516 系列最新版。
+          if [ "$BYOND_MAJOR" = "516" ] && [ "$BYOND_MINOR" -lt 1693 ]; then
+            echo "NOTE: dependencies.sh 钉的是 $BYOND_MAJOR.$BYOND_MINOR，抬到 516.1693（64K 变量 bug + labeled-loop 回归修复）"
+            BYOND_MINOR=1693
+          fi
+          echo "byond_major=$BYOND_MAJOR" >> "$GITHUB_OUTPUT"
+          echo "byond=$BYOND_MAJOR.$BYOND_MINOR" >> "$GITHUB_OUTPUT"
+          echo "bun=$BUN_VERSION" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git -C src rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "short=$(git -C src rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          echo "date=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+          echo "datetag=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+          echo "byond=$BYOND_MAJOR.$BYOND_MINOR / bun=$BUN_VERSION"
+
+      # ---------- 2. BYOND（缓存 + 429 重试） ----------
+      - name: Cache BYOND
+        uses: actions/cache@v4
+        with:
+          path: byond
+          key: byond-${{ steps.deps.outputs.byond }}
+
+      - name: Fetch BYOND ${{ steps.deps.outputs.byond }}
+        shell: pwsh
+        run: |
+          $ver   = "${{ steps.deps.outputs.byond }}"
+          $major = "${{ steps.deps.outputs.byond_major }}"
+          $exe   = "byond\byond\bin\dm.exe"
+          if (Test-Path $exe) {
+            Write-Host "BYOND already cached: $exe"
+            exit 0
+          }
+          $url = "https://www.byond.com/download/build/$major/${ver}_byond.zip"
+          $zip = "byond.zip"
+          for ($i = 1; $i -le 6; $i++) {
+            try {
+              Write-Host "GET $url (attempt $i)"
+              Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing -Headers @{ 'User-Agent' = 'splurt-ci/1.0' }
+              break
+            } catch {
+              Write-Warning "attempt $i failed: $($_.Exception.Message)"
+              if ($i -eq 6) { throw "cannot download BYOND $ver (byond.com may be rate limiting: 429)" }
+              Start-Sleep -Seconds (10 * $i)
+            }
+          }
+          Expand-Archive -Path $zip -DestinationPath byond -Force
+          Remove-Item $zip -Force
+          if (-not (Test-Path $exe)) { throw "BYOND extracted but $exe missing" }
+          & $exe 2>&1 | Select-Object -First 3   # 打印版本，失败不影响
+
+      # ---------- 3. Bun（版本同样来自 dependencies.sh） ----------
+      - name: Setup Bun ${{ steps.deps.outputs.bun }}
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ steps.deps.outputs.bun }}
+
+      # ---------- 3.5 x86 VC++ 运行库（DreamDaemon 依赖 mfc140u.dll） ----------
+      # 实测：dm.exe 只要 vcruntime140.dll（运行器上有），但 dreamdaemon.exe 还要 mfc140u.dll
+      # → 缺了会以 0xC0000135 (STATUS_DLL_NOT_FOUND) 秒退。
+      # 又实测：装 vcredist 会返回 1638（已存在更新版本）而被跳过，SysWOW64 里依然没有 MFC
+      # → 所以"装"只是尽力，真正的兜底是：在 SysWOW64 / VS 的 Redist 目录里把 DLL 找出来，
+      #    放 staging 目录，稍后原样打进包的 byond\bin（app-local 部署，玩家端也不需要装运行库）。
+      - name: Provide x86 VC++ runtime DLLs
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:GITHUB_WORKSPACE 'vc-dlls'
+          New-Item -ItemType Directory -Force $stage | Out-Null
+
+          $vc = Join-Path $env:RUNNER_TEMP 'vc_redist.x86.exe'
+          try {
+            Invoke-WebRequest -Uri 'https://aka.ms/vs/17/release/vc_redist.x86.exe' -OutFile $vc -UseBasicParsing
+            $p = Start-Process -FilePath $vc -ArgumentList '/install','/quiet','/norestart' -Wait -PassThru
+            Write-Host "vcredist exit = $($p.ExitCode)  (0/3010=成功；1638=已有更新版本，继续找 DLL)"
+          } catch {
+            Write-Warning "vcredist install skipped: $($_.Exception.Message)"
+          }
+
+          $want = @('mfc140u.dll','msvcp140.dll','msvcp140_1.dll','msvcp140_2.dll','concrt140.dll','vcruntime140.dll')
+          $roots = @(
+            "$env:SystemRoot\SysWOW64",
+            'C:\Program Files (x86)\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x86\Microsoft.VC*',
+            'C:\Program Files\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x86\Microsoft.VC*'
+          )
+
+          $got = @()
+          foreach ($d in $want) {
+            $src = $null
+            foreach ($r in $roots) {
+              $hit = Get-ChildItem -Path (Join-Path $r $d) -File -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($hit) { $src = $hit.FullName; break }
+            }
+            if ($src) {
+              Copy-Item $src $stage -Force
+              $got += $d
+              Write-Host ("  {0,-18} <- {1}" -f $d, $src)
+            } else {
+              Write-Host ("  {0,-18} (not found)" -f $d)
+            }
+          }
+          if ($got -notcontains 'mfc140u.dll') {
+            throw "mfc140u.dll 找不到：SysWOW64 与 VS Redist 目录都没有 —— DreamDaemon 无法运行"
+          }
+          Write-Host "staged: $($got -join ', ')"
+
+      # ---------- 4. tgui / tgfont（绕过 biome-install，它只服务 lint） ----------
+      - name: Build tgui & tgfont
+        shell: pwsh
+        working-directory: src
+        run: |
+          Push-Location tgui
+          bun install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { throw "bun install (tgui) failed" }
+          bun run tgui:build
+          if ($LASTEXITCODE -ne 0) { throw "tgui:build failed" }
+          Set-Location packages/tgfont
+          bun run tgfont:build
+          if ($LASTEXITCODE -ne 0) { throw "tgfont:build failed" }
+          Pop-Location
+
+          # 断言：4 → 16，且 tgfont 产物在
+          $pub = (Get-ChildItem tgui\public -Force | Measure-Object).Count
+          Write-Host "tgui/public files = $pub"
+          if ($pub -lt 10) { throw "tgui bundles missing (public has $pub files, expected 16)" }
+          if (-not (Test-Path tgui\packages\tgfont\dist\tgfont.css)) { throw "tgfont.css missing" }
+
+      # ---------- 4.5 修大厅：zzplurt 的 5 行 get_title_html() 覆盖 skyrat 实现 ----------
+      # SPLURT 这里只修覆盖关系，保留 SPLURT 自己的大厅外观。
+      - name: Patch SPLURT title screen
+        shell: pwsh
+        run: ./pack/scripts/patch-lobby.ps1 -SrcDir src -Profile splurt
+
+      # ---------- 4.6 修上游编译错误（不改上游仓库） ----------
+      # 保留通用补丁脚本；SPLURT 若不含对应模式会自动 skip。
+      - name: Patch upstream compile errors
+        run: ./pack/scripts/patch-compile.ps1 -SrcDir src
+      # ---------- 5. 编译 DM（-DCBT 由 build.ts 负责；顺带下 cutter + python） ----------
+      - name: Compile DM
+        shell: pwsh
+        working-directory: src
+        env:
+          DM_EXE: ${{ github.workspace }}\byond\byond\bin\dm.exe
+        run: |
+          bun tools/build/build.ts dm
+          if ($LASTEXITCODE -ne 0) { throw "DM compile failed (see log above: need '0 errors')" }
+          foreach ($f in 'tgstation.dmb','tgstation.rsc') {
+            if (-not (Test-Path $f)) { throw "$f not produced" }
+            Write-Host ("{0} = {1:N1} MB" -f $f, ((Get-Item $f).Length / 1MB))
+          }
+
+      # ---------- 6. 组装 ----------
+      - name: Assemble (deploy.sh + engine + config + launchers + sounds)
+        shell: pwsh
+        run: |
+          $out = "${{ env.OUT_DIR }}"
+          New-Item -ItemType Directory -Force (Split-Path $out) | Out-Null
+          if (Test-Path $out) { Remove-Item $out -Recurse -Force }
+
+          # 6.1 deploy.sh（官方清单；Git Bash 里跑，Msys 分支才会拷 dll）
+          Push-Location src
+          $env:MSYS_NO_PATHCONV = "1"
+          bash tools/deploy.sh "../$out"
+          Pop-Location
+          if ((Get-ChildItem $out -Force | Measure-Object).Count -lt 8) { throw "deploy.sh produced too little" }
+
+          # 6.2 便携引擎（整目录，玩家不用装 BYOND）
+          Copy-Item byond\byond $out\byond -Recurse -Force
+
+          # 6.2.1 把 x86 VC++ 运行库打进 byond\bin（app-local 部署）
+          #       BYOND 的 zip 不自带 MFC，dreamdaemon.exe 需要 mfc140u.dll；
+          #       运行器上一般也没有 → 由 "Provide x86 VC++ runtime DLLs" 步骤先放到 vc-dlls\
+          $stage = Join-Path $env:GITHUB_WORKSPACE 'vc-dlls'
+          if (-not (Test-Path (Join-Path $stage 'mfc140u.dll'))) {
+            throw "vc-dlls\mfc140u.dll 不存在 —— 上一步没准备好运行库，包会跑不起来"
+          }
+          Copy-Item (Join-Path $stage '*.dll') (Join-Path $out 'byond\bin') -Force
+          Write-Host ("bundled VC++ dlls into byond\bin: {0}" -f ((Get-ChildItem $stage -Filter *.dll | Select-Object -Expand Name) -join ', '))
+
+          # 6.2.2 把 DX9 的 d3dx9_43.dll / D3DCompiler_43.dll 解出来也放进 byond\bin
+          #       实测（dumpbin + 字符串扫描）：byondwin.dll 依赖 d3d9.dll 和 d3dx9_43.dll。
+          #       开发机有 DX9 所以本地能跑；GitHub 运行器没有 → dreamdaemon 加载 byondwin.dll
+          #       失败，表现为 0xC0000135。BYOND 的 zip 自带 directx\*.cab 正是给这个用的。
+          $dxDir = Join-Path $out 'byond\directx'
+          $expand = Join-Path $env:SystemRoot 'System32\expand.exe'
+          $dxNeeded = @(
+            @{ Cab = 'Jun2010_d3dx9_43_x86.cab';        Dll = 'd3dx9_43.dll' },
+            @{ Cab = 'Jun2010_D3DCompiler_43_x86.cab';  Dll = 'D3DCompiler_43.dll' }
+          )
+          foreach ($n in $dxNeeded) {
+            $cab = Join-Path $dxDir $n.Cab
+            if (-not (Test-Path $cab)) { Write-Warning "cab 不存在：$cab（跳过 $($n.Dll)）"; continue }
+            $tmp = Join-Path $env:RUNNER_TEMP ("dx_" + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Force $tmp | Out-Null
+            & $expand "-F:$($n.Dll)" $cab $tmp 2>&1 | Out-Null
+            $got = Get-ChildItem $tmp -Recurse -Filter $n.Dll -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($got) {
+              Copy-Item $got.FullName (Join-Path $out 'byond\bin') -Force
+              Write-Host ("  DX: {0} <- {1}" -f $n.Dll, $cab)
+            } else {
+              Write-Warning "没能从 $($n.Cab) 解出 $($n.Dll)"
+            }
+            Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          if (-not (Test-Path (Join-Path $out 'byond\bin\d3dx9_43.dll'))) {
+            throw "d3dx9_43.dll 没能放进 byond\bin —— byondwin.dll 会加载失败（0xC0000135）"
+          }
+
+          # 6.2.3 大厅资源：SPLURT 标题页用 modular_skyrat/modules/title_screen/icons 里的 loading_screen.gif。
+          #        deploy_bubber.sh 通常会拷过去；这里再显式确认一份，缺了会空白。
+          $lobbyAssets = @(
+            'modular_skyrat\modules\title_screen\icons'
+          )
+          foreach ($rel in $lobbyAssets) {
+            $s = Join-Path 'src' $rel
+            if (-not (Test-Path $s)) { Write-Warning "lobby 资源目录不存在：$rel"; continue }
+            $d = Join-Path $out $rel
+            New-Item -ItemType Directory -Force $d | Out-Null
+            Copy-Item (Join-Path $s '*') $d -Recurse -Force
+            $n = (Get-ChildItem $d -Recurse -File | Measure-Object).Count
+            Write-Host ("  lobby assets: {0}  ({1} 个文件)" -f $rel, $n)
+          }
+          $mustLobby = 'modular_skyrat\modules\title_screen\icons\loading_screen.gif'
+          if (-not (Test-Path (Join-Path $out $mustLobby))) { throw "大厅资源缺失：$mustLobby（标题页背景会空白）" }
+
+          # 6.2.4 运行时从磁盘读的资源：deploy.sh 的最小清单完全没覆盖，漏一个就静默坏一块
+          #       实测：html/statbrowser.{html,js,css} 缺失 → 状态面板那个浏览器永远空白、
+          #       连"状态/管理/IC/导师/OOC"标签页都没有（截图对比确认）
+          $runtimeDirs = @(
+            'html',                                        # statbrowser + changelogs + jquery/font-awesome
+            'interface\fonts',                             # Grand9K_Pixel / Pixellari
+            'modular_zh\modules\i18n\fonts',                # escape menu 中文字体
+            'tgui\packages\tgui-escape-menu\styles'         # escape menu fonts.css
+          )
+          foreach ($rel in $runtimeDirs) {
+            $s = Join-Path 'src' $rel
+            if (-not (Test-Path $s)) { Write-Warning "运行时资源目录不存在（上游改了？）：$rel"; continue }
+            $d = Join-Path $out $rel
+            New-Item -ItemType Directory -Force $d | Out-Null
+            Copy-Item (Join-Path $s '*') $d -Recurse -Force
+            $n = (Get-ChildItem $d -Recurse -File | Measure-Object).Count
+            $mb = (Get-ChildItem $d -Recurse -File | Measure-Object Length -Sum).Sum / 1MB
+            Write-Host ("  runtime assets: {0}  ({1} 个文件 / {2:N1} MB)" -f $rel, $n, $mb)
+          }
+
+          # 6.3 配置：SERVERNAME 写 config.txt；语言设置优先写 game_options.txt（SPLURT 已默认 zh-Hans）
+          Copy-Item src\config $out\config -Recurse -Force
+          $cfg = Join-Path $out 'config\config.txt'
+          $name = if ("${{ inputs.server_name }}") { "${{ inputs.server_name }}" } else { "SPLURT 中文测试服" }
+          Add-Content -Path $cfg -Value "`r`nSERVERNAME $name" -Encoding UTF8
+          $gopt = Join-Path $out 'config\game_options.txt'
+          if ((Test-Path $gopt) -and -not (Select-String -Path $gopt -Pattern '^\s*I18N_SERVER_LOCALE\s' -Quiet)) {
+            Add-Content -Path $gopt -Value "`r`nI18N_SERVER_LOCALE zh-Hans" -Encoding UTF8
+          }
+          if (Test-Path $gopt) {
+            $loc = (Select-String -Path $gopt -Pattern '^\s*I18N_SERVER_LOCALE\s' | Select-Object -First 1).Line
+            if ($loc) { Write-Host ("  locale: " + $loc.Trim()) }
+          }
+
+          # 6.4 启动脚本
+          Copy-Item pack\launcher_splurt\*.bat $out -Force
+
+          # 6.5 声音补齐：deploy.sh 只拷 sound/runtime，而 rust_g 算音频时长要读磁盘
+          #     → 把 src 里所有 sound 目录整体镜像进包（通用，不写死模块名）
+          $srcRoot = (Resolve-Path src).Path
+          $n = 0
+          Get-ChildItem -Path src -Recurse -Directory -Filter sound -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -notmatch '\\node_modules\\' } |
+            ForEach-Object {
+              $rel = $_.FullName.Substring($srcRoot.Length + 1)
+              $dst = Join-Path $out $rel
+              New-Item -ItemType Directory -Force $dst | Out-Null
+              Copy-Item (Join-Path $_.FullName '*') $dst -Recurse -Force -ErrorAction SilentlyContinue
+              $n++
+            }
+          Write-Host "mirrored $n sound directories"
+
+          New-Item -ItemType Directory -Force (Join-Path $out 'data') | Out-Null
+          $size = ((Get-ChildItem $out -Recurse -File -Force | Measure-Object Length -Sum).Sum / 1MB)
+          Write-Host ("package size = {0:N0} MB" -f $size)
+
+      # ---------- 6.95 审计：代码里 file("...") 的每个字面路径，包里都必须有 ----------
+      # 这些文件不被编译进 dmb，是运行时从磁盘读的；deploy.sh 的最小清单管不到它们。
+      # 一旦漏掉，功能会静默变空白（例：html/statbrowser.* 缺失 → 状态面板全白、无标签页）。
+      - name: Audit runtime disk files
+        shell: pwsh
+        run: |
+          $out = "${{ env.OUT_DIR }}"
+          $dmFiles = Get-ChildItem src -Recurse -Filter *.dm -File -ErrorAction SilentlyContinue
+          $hits = $dmFiles | Select-String -Pattern 'file\(\s*"([^"\[\]]+)"' -AllMatches
+          $paths = $hits | ForEach-Object { $_.Matches } | ForEach-Object { $_.Groups[1].Value } |
+                   Where-Object { $_ -match '/' -and $_ -notmatch '^data/' } | Sort-Object -Unique
+          $missing = @()
+          foreach ($p in $paths) {
+            $rel = $p -replace '/', '\'
+            if (-not (Test-Path (Join-Path 'src' $rel))) { continue }   # 只在仓库里存在过的才算“该带上的”
+            if (-not (Test-Path (Join-Path $out $rel))) { $missing += $p }
+          }
+          Write-Host ("file() 字面路径 {0} 个；本应带上但包里缺失 {1} 个" -f $paths.Count, $missing.Count)
+          if ($missing.Count -gt 0) {
+            $missing | ForEach-Object { Write-Host "  MISSING: $_" }
+            throw "包里缺运行时资源（对应功能会静默变空白）：$($missing -join ', ')"
+          }
+          Write-Host "  ✓ 运行时资源齐全"
+
+      # ---------- 6.9 诊断：谁缺 DLL 就让它自己说出来 ----------
+      # 只打印信息，不判失败（真正的判据在冒烟测试）
+      - name: Diagnose DreamDaemon dependencies
+        shell: pwsh
+        run: |
+          $bin = Join-Path "${{ env.OUT_DIR }}" 'byond\bin'
+          $exe = Join-Path $bin 'dreamdaemon.exe'
+          Write-Host "== byond\bin 内容 =="
+          Get-ChildItem $bin | Select-Object Name, Length | Format-Table -AutoSize | Out-String | Write-Host
+
+          Write-Host "== 试运行 dreamdaemon.exe（5 秒后强杀，避免缺 DLL 时弹框阻塞）=="
+          # 不带重定向启动时，缺 DLL 会触发 Windows 的"无法启动"对话框并一直阻塞
+          # （首次实测把整个步骤挂死了）→ 必须用重定向 + 超时。
+          $o = Join-Path $env:RUNNER_TEMP 'dd-out.txt'
+          $e = Join-Path $env:RUNNER_TEMP 'dd-err.txt'
+          $p = Start-Process -FilePath $exe -PassThru -RedirectStandardOutput $o -RedirectStandardError $e
+          Start-Sleep -Seconds 5
+          if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; Write-Host "(进程还在跑，已强杀)" }
+          $p.Refresh()
+          Write-Host "exit code = $($p.ExitCode)  (0xC0000135 = -1073741515 表示缺 DLL)"
+          foreach ($f in @($o,$e)) { if (Test-Path $f) { Get-Content $f -TotalCount 10 | Out-String | Write-Host } }
+
+          # ---- 带参数实跑 60 秒：看它到底是"在加载"还是"卡死在对话框" ----
+          $pkg = (Resolve-Path "${{ env.OUT_DIR }}").Path
+          $probeLog = Join-Path $pkg 'data\probe.log'
+          Remove-Item $probeLog -ErrorAction SilentlyContinue
+          foreach ($launcher in @('dreamdaemon.exe','dd.exe')) {
+            $lx = Join-Path $pkg "byond\bin\$launcher"
+            if (-not (Test-Path $lx)) { continue }
+            Write-Host "== 用 $launcher 实跑 60 秒 =="
+            $po = Join-Path $env:RUNNER_TEMP "$launcher.out.txt"
+            $pe = Join-Path $env:RUNNER_TEMP "$launcher.err.txt"
+            $pi = Join-Path $env:RUNNER_TEMP "$launcher.in.txt"
+            '' | Set-Content $pi -Encoding ascii     # 空 stdin，避免任何 "按任意键" 阻塞
+            $pr = Start-Process -FilePath $lx -WorkingDirectory $pkg -PassThru `
+                    -ArgumentList @('tgstation.dmb','-port','1338','-trusted','-log',$probeLog,'-verbose') `
+                    -RedirectStandardOutput $po -RedirectStandardError $pe -RedirectStandardInput $pi
+            for ($t = 0; $t -lt 60; $t += 5) {
+              Start-Sleep -Seconds 5
+              if ($pr.HasExited) { break }
+            }
+            $alive = -not $pr.HasExited
+            if ($alive) { Write-Host "(60s 后仍存活 → 可能卡住)" ; Stop-Process -Id $pr.Id -Force -ErrorAction SilentlyContinue }
+            $pr.Refresh()
+            Write-Host ("exit={0}  log存在的={1}" -f $pr.ExitCode, (Test-Path $probeLog))
+            if (Test-Path $probeLog) { Write-Host "--- probe.log 前 15 行 ---"; Get-Content $probeLog -TotalCount 15 | Out-String | Write-Host }
+            foreach ($x in @($po,$pe)) { if ((Test-Path $x) -and (Get-Item $x).Length -gt 0) { Write-Host "--- $([IO.Path]::GetFileName($x)) ---"; Get-Content $x -TotalCount 20 | Out-String | Write-Host } }
+            if ($pr.ExitCode -ne 0 -and -not $alive) { Write-Host "($launcher 已退出，继续试下一个)" }
+          }
+
+          $dumpbin = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe' -ErrorAction SilentlyContinue |
+                     Select-Object -First 1 -ExpandProperty FullName
+          if ($dumpbin) {
+            Write-Host "== dumpbin /dependents =="
+            & $dumpbin /nologo /dependents $exe 2>&1 | Out-String | Write-Host
+          } else {
+            Write-Host "(runner 上没有 dumpbin，跳过依赖列表)"
+          }
+
+          Write-Host "== 逐个依赖检查是否可解析（app 目录 / SysWOW64 / System32）=="
+          $dirs = @($bin, "$env:SystemRoot\SysWOW64", "$env:SystemRoot\System32")
+          foreach ($d in 'byondcore.dll','byondwin.dll','byondext.dll','mfc140u.dll','msvcp140.dll','vcruntime140.dll','d3dx9_43.dll','D3DCompiler_43.dll','d3d9.dll','fmodex.dll','comctl32.dll','ws2_32.dll','winmm.dll','ole32.dll','oleaut32.dll','dwmapi.dll','uxtheme.dll','shlwapi.dll') {
+            $where = $dirs | Where-Object { Test-Path (Join-Path $_ $d) } | Select-Object -First 1
+            if (-not $where) { $where = 'MISSING' }
+            Write-Host ("  {0,-22} {1}" -f $d, $where)
+          }
+
+      # ---------- 7. 冒烟测试：真启动一次，等 Initializations complete ----------
+      - name: Smoke test (real boot)
+        shell: pwsh
+        run: ./pack/scripts/smoke-test.ps1 -PackageDir "${{ env.OUT_DIR }}"
+
+      # ---------- 8. 打包 + 源码归档（AGPL） + 校验和 ----------
+      - name: Zip package & source
+        shell: pwsh
+        run: |
+          $short = "${{ steps.deps.outputs.short }}"
+          $name  = "SPLURT-Server-$short-win64.zip"
+          $src   = "SPLURT-Source-$short.zip"
+          $root  = (Get-Location).Path
+
+          # 兜底：万一还有 dd/dreamdaemon 残留，先清掉；再把运行时产物删一遍
+          Get-Process -Name dd,dreamdaemon -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 2
+          foreach ($rel in 'tgstation.dyn.rsc','tgstation.dyn.rsc.lk','tgstation.rsc.lk') {
+            $f = Join-Path "${{ env.OUT_DIR }}" $rel
+            if (Test-Path $f) { Remove-Item $f -Force -ErrorAction SilentlyContinue; Write-Host "  pre-clean $rel" }
+          }
+
+          # 实测 run #14：7z 会因"文件被另一个进程占用"失败 → 重试 3 次
+          $ok = $false
+          for ($try = 1; $try -le 3; $try++) {
+            if (Test-Path $name) { Remove-Item $name -Force -ErrorAction SilentlyContinue }
+            7z a -tzip -mx=5 "$name" "${{ env.OUT_DIR }}\*" | Out-Null
+            if ($LASTEXITCODE -eq 0) { $ok = $true; break }
+            Write-Warning "7z attempt $try failed (exit $LASTEXITCODE)，10 秒后重试"
+            Get-Process -Name dd,dreamdaemon -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 10
+          }
+          if (-not $ok) { throw "7z failed after 3 attempts（多为运行时文件仍被占用）" }
+
+          # ⚠️ git -C src 会先切到 src/ 再执行，所以 -o 必须给绝对路径，
+          #    否则 zip 会落在 src\ 里（run #11 就是这样：git 返回 0 但根目录没有文件）
+          git -C src archive --format=zip -o "$root\$src" HEAD
+          if ($LASTEXITCODE -ne 0) { throw "git archive failed" }
+
+          $lines = @(
+            foreach ($f in @($name,$src)) {
+              $full = Join-Path $root $f
+              if (-not (Test-Path $full)) { throw "$f 没生成（期望位置：$full）" }
+              Write-Host ("{0} = {1:N0} MB" -f $f, ((Get-Item $full).Length/1MB))
+              (Get-FileHash $full -Algorithm SHA256).Hash.ToLower() + "  $f"
+            }
+          )
+          if ($lines.Count -ne 2) { throw "SHA256SUMS 行数异常：$($lines.Count)" }
+          $lines | Set-Content -Path SHA256SUMS.txt -Encoding UTF8
+          Get-Content SHA256SUMS.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SPLURT-Server-${{ steps.deps.outputs.short }}
+          path: |
+            SPLURT-Server-*.zip
+            SPLURT-Source-*.zip
+            SHA256SUMS.txt
+          retention-days: 14
+
+      # ---------- 9. 决定发布标签 ----------
+      # 本工作流只手动触发：只有填了 release_tag 才发布，否则只上传 Artifact。
+      - name: Decide release tag
+        id: rel
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ inputs.release_tag }}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [ -z "$tag" ]; then echo "release tag = (none) → 只上传 Artifact"; else echo "release tag = $tag"; fi
+
+      # ---------- 10. 发布 Release ----------
+      - name: Publish release
+        if: ${{ steps.rel.outputs.tag != '' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.rel.outputs.tag }}
+          name: SPLURT 一键包 · ${{ steps.deps.outputs.datetag }} · ${{ steps.deps.outputs.short }}
+          make_latest: false
+          body: |
+            SPLURT 中文版 Windows 一键开服包（自带 BYOND 引擎，解压双击 `start_server.bat`）
+
+            - 源码 commit：`${{ steps.deps.outputs.sha }}`
+            - BYOND：`${{ steps.deps.outputs.byond }}`
+            - 构建：GitHub Actions [`${{ github.run_id }}`](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})（windows-latest）
+            - 触发方式：`${{ github.event_name }}`
+            - 校验：见 `SHA256SUMS.txt`
+
+            ⚠️ 本工作流只在手动填了 `release_tag` 时发布；标签建议用 `splurt-server-<短sha>`，
+            裁剪步骤只处理 `splurt-*`，不会动天关13 的 Release。
+
+            ⚠️ 玩家连接仍需自行安装 BYOND 客户端（包内 `byond\bin\dreamseeker.exe` 仅用于本机测试）。
+            ⚠️ 许可 AGPL-3.0：源码归档 `SPLURT-Source-*.zip` 与本包同页提供。
+            ⚠️ 非官方社区包，与上游无隶属关系。
+          files: |
+            SPLURT-Server-*.zip
+            SPLURT-Source-*.zip
+            SHA256SUMS.txt
+          fail_on_unmatched_files: true
+
+      # ---------- 11. 清理旧版本：只保留最近 5 条（刚发的那条永远保留）----------
+      # 上游一天能推几十个提交，每个提交一条版本，页面会很快堆满，所以发完就裁。
+      # 这里是收尾工作，任何失败都只告警，不让已经成功的发布变红。
+      - name: Prune old releases
+        if: ${{ steps.rel.outputs.tag != '' }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $keep = 5
+          $protect = "${{ steps.rel.outputs.tag }}"
+          if ($protect -and $protect -notlike 'splurt-*') {
+            Write-Host "本次 tag 不是 splurt-*，跳过 SPLURT 版本裁剪"
+            return
+          }
+          $headers = @{
+            Authorization          = "Bearer $env:GH_TOKEN"
+            Accept                 = 'application/vnd.github+json'
+            'X-GitHub-Api-Version' = '2022-11-28'
+            'User-Agent'           = 'splurt-pack'
+          }
+          $api = "https://api.github.com/repos/$($env:GITHUB_REPOSITORY)"
+
+          try {
+            $all = @()
+            for ($page = 1; $page -le 10; $page++) {
+              $batch = Invoke-RestMethod -Uri "$api/releases?per_page=100&page=$page" -Headers $headers
+              $got = @($batch | Where-Object { $_ })
+              if ($got.Count -eq 0) { break }
+              $all += $got
+              if ($got.Count -lt 100) { break }
+            }
+
+            # 排序依据必须是 published_at。这些 release 的 created_at 可能是同一个值
+            # （取自 tag），按它排序顺序随机，裁剪结果不可预测。
+            # 只裁剪 SPLURT 的版本，避免误删同一仓库里的天关13 Release。
+            $published = @($all | Where-Object { -not $_.draft -and $_.tag_name -like 'splurt-*' } |
+                           Sort-Object -Property @{ Expression = { $_.published_at }; Descending = $true })
+            Write-Host ("现有 {0} 条版本，保留最近 {1} 条（本次发布：{2}）" -f $published.Count, $keep, $protect)
+
+            $keepSet = @($published | Select-Object -First $keep)
+            if ($protect -and @($keepSet | Where-Object { $_.tag_name -eq $protect }).Count -eq 0) {
+              $keepSet = @($published | Where-Object { $_.tag_name -eq $protect }) +
+                         @($published | Select-Object -First ([Math]::Max(0, $keep - 1)))
+            }
+            $keepTags = @($keepSet | ForEach-Object { $_.tag_name } | Select-Object -Unique)
+            $drop = @($published | Where-Object { $keepTags -notcontains $_.tag_name })
+
+            if ($drop.Count -eq 0) {
+              Write-Host ("  无需清理，保留：{0}" -f ($keepTags -join ', '))
+            } else {
+              foreach ($r in $drop) {
+                Write-Host ("  删除 {0}（发布于 {1}）" -f $r.tag_name, $r.published_at)
+                try {
+                  Invoke-RestMethod -Method Delete -Uri "$api/releases/$($r.id)" -Headers $headers | Out-Null
+                } catch {
+                  Write-Warning "    删除版本失败：$($_.Exception.Message)"
+                  continue
+                }
+                try {
+                  Invoke-RestMethod -Method Delete -Uri "$api/git/refs/tags/$([uri]::EscapeDataString($r.tag_name))" -Headers $headers | Out-Null
+                } catch {
+                  Write-Warning "    对应 tag 未删除（可能已不存在）：$($r.tag_name)"
+                }
+              }
+            }
+
+            # Invoke-RestMethod 返回的数组不能被 @() 直接包成单个元素后再取属性，
+            # 必须先展开，否则 Select-Object -ExpandProperty 会报 "cannot be found"。
+            $after = Invoke-RestMethod -Uri "$api/releases?per_page=100" -Headers $headers
+            $afterNames = @($after | ForEach-Object { $_.tag_name })
+            Write-Host ("清理后剩余 {0} 条：{1}" -f $afterNames.Count, ($afterNames -join ', '))
+          } catch {
+            Write-Warning "清理旧版本时出错（不影响本次发布）：$($_.Exception.Message)"
+          }

@@ -14,10 +14,16 @@
 #   1. 把 zzplurt 那份改名成 tg_lobby_suppressed()，保留它"启动期/自定义载入条时不显示大厅"的原意
 #   2. 在天关版 get_title_html() 开头调用这个守卫
 #
-# 用法：./pack/scripts/patch-lobby.ps1 -SrcDir src
+# 用法：./pack/scripts/patch-lobby.ps1 -SrcDir src [-Profile tianguan|splurt]
+#   tianguan（默认）：天关版大厅，额外调整展示图/背景，并支持 TG-DIAG
+#   splurt：只修 zzplurt 覆盖，保留 SPLURT 自己的大厅外观
 
 [CmdletBinding()]
-param([string]$SrcDir = 'src', [switch]$Diagnostics)
+param(
+  [string]$SrcDir = 'src',
+  [ValidateSet('tianguan', 'splurt')][string]$Profile = 'tianguan',
+  [switch]$Diagnostics
+)
 
 $ErrorActionPreference = 'Stop'
 
@@ -50,16 +56,16 @@ if ($zz -match '(?m)^\s*/mob/dead/new_player(/proc)?/get_title_html\s*\(') {
 
 # ---------- 2. 天关版：接上守卫 ----------
 $sk = [IO.File]::ReadAllText($skyrat, [Text.Encoding]::UTF8)
-if ($sk -notmatch 'TG_LOBBY_ART_CANDIDATES') {
+if ($Profile -eq 'tianguan' -and $sk -notmatch 'TG_LOBBY_ART_CANDIDATES') {
   throw "patch-lobby: $skyrat 看起来不是天关大厅那份（找不到 TG_LOBBY_ART_CANDIDATES）"
 }
 if ($sk -match 'tg_lobby_suppressed\(\)') {
-  Write-Host "  [skip] 天关版已带守卫"
+  Write-Host "  [skip] skyrat 版已带守卫"
 } else {
   # 允许 CRLF / LF 两种写法
   $pat = '(?m)^/mob/dead/new_player/proc/get_title_html\(\)\r?\n(\t+)var/dat = SStitle\.title_html'
   $m = [regex]::Match($sk, $pat)
-  if (-not $m.Success) { throw "patch-lobby: 天关版 get_title_html() 的开头不是预期形状，请人工看一下 $skyrat" }
+  if (-not $m.Success) { throw "patch-lobby: skyrat 版 get_title_html() 的开头不是预期形状，请人工看一下 $skyrat" }
   # 注意：用 Remove/Insert 拼，不要用正则替换的 `$1`（PowerShell 双引号里的 $1 会被当变量展开）
   $tab = $m.Groups[1].Value
   $insert = "/mob/dead/new_player/proc/get_title_html()`n" +
@@ -68,7 +74,7 @@ if ($sk -match 'tg_lobby_suppressed\(\)') {
             $tab + "var/dat = SStitle.title_html"
   $sk2 = $sk.Remove($m.Index, $m.Length).Insert($m.Index, $insert)
   [IO.File]::WriteAllText($skyrat, $sk2, (New-Object Text.UTF8Encoding($false)))
-  Write-Host "  [ok] 天关版: get_title_html() 开头已插入 tg_lobby_suppressed() 守卫"
+  Write-Host "  [ok] skyrat 版: get_title_html() 开头已插入 tg_lobby_suppressed() 守卫"
 }
 
 # ---------- 2.5 外观：去掉侧栏展示图（PLEASE WAIT），背景改全黑 ----------
@@ -77,6 +83,7 @@ if ($sk -match 'tg_lobby_suppressed\(\)') {
 # modular_skyrat/.../loading_screen.gif，就是玩家看到的 "PLEASE WAIT"。
 # 展示框 CSS 是 width:100% height:18vmin object-fit:cover，把 32x32 拉进去只会糊成一团，
 # 所以按用户要求：不放展示图，背景由纯黑 div 负责。
+if ($Profile -eq 'tianguan') {
 $skA = [IO.File]::ReadAllText($skyrat, [Text.Encoding]::UTF8)
 if ($skA -match 'class="tg_art"') {
   $patArt = '(?m)^\t\tvar/art_tag = tg_lobby_art_html\(\)\r?\n\t\tif\(art_tag\)\r?\n\t\t\tdat \+= \{"<div class="tg_art">\[art_tag\]</div>"\}'
@@ -100,9 +107,12 @@ if ($skB -match 'class="bg"') {
   [IO.File]::WriteAllText($skyrat, $skB, (New-Object Text.UTF8Encoding($false)))
   Write-Host "  [ok] 天关版: 主菜单背景改为纯黑（不再显示 SPLURT 那张图）"
 } else { Write-Host "  [skip] 天关版背景已处理" }
+} else {
+  Write-Host "  [skip] SPLURT profile: 保留上游大厅外观，不做天关版展示图/背景调整"
+}
 
-# ---------- 3. 运行期自检日志（TG-DIAG，仅在 -Diagnostics 时注入）----------
-if ($Diagnostics) {
+# ---------- 3. 运行期自检日志（TG-DIAG，仅在 -Diagnostics 且 tianguan profile 时注入）----------
+if ($Diagnostics -and $Profile -eq 'tianguan') {
 # 目的：大厅是否真的用了天关版 HTML、图标能不能从磁盘找到，都写进 data\server.log，
 #       玩家一开服就能看到，不用靠猜。看到 TG-DIAG 行就说明这些代码真的在跑。
 $np = Join-Path $SrcDir 'modular_skyrat/modules/title_screen/code/new_player.dm'
@@ -149,6 +159,6 @@ if ($zzAfter -notmatch 'tg_lobby_suppressed')                { throw "自检失�
 if ($skAfter -notmatch 'if\(tg_lobby_suppressed\(\)\)')      { throw "自检失败：天关版没有接上守卫" }
 if (([regex]::Matches($skAfter, 'get_title_html\(\)')).Count -lt 1) { throw "自检失败：天关版 get_title_html() 不见了" }
 
-Write-Host "  [verify] 天关大厅 HTML 现在是唯一的 get_title_html() 实现"
-Write-Host ("  [verify] 天关版行数 = {0}，zzplurt 版行数 = {1}" -f `
+Write-Host "  [verify] skyrat 大厅 HTML 现在是唯一的 get_title_html() 实现"
+Write-Host ("  [verify] skyrat 版行数 = {0}，zzplurt 版行数 = {1}" -f `
   ($skAfter -split "`n").Count, ($zzAfter -split "`n").Count)

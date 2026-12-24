@@ -22,7 +22,12 @@
 #      如果上游/分支已经给 cached 标注了 /datum 并保留 QDELETED(cached)，
 #      脚本直接 skip，不再改写成 `:`。
 #
-# 两个补丁都幂等；上游修复后模式匹配不到，脚本会打印 skip 而不是失败。
+#   3. BYOND 516.1692+ 的 global.vars 空键回归（运行时，不是编译错误）
+#      遍历 global.vars 时可能拿到 null 键，`global.vars[null]` 会 bad index；
+#      Master.New() 因此中止，子系统/全局列表都没初始化，随后所有 /client/New
+#      都报 bad index。修法：在六个已知遍历处补 `if(isnull(key)) continue`。
+#
+# 这些补丁都幂等；上游修复后模式匹配不到，脚本会打印 skip 而不是失败。
 #
 # 用法：./pack/scripts/patch-compile.ps1 -SrcDir src
 
@@ -30,6 +35,53 @@
 param([string]$SrcDir = 'src')
 
 $ErrorActionPreference = 'Stop'
+
+$globalVarsFiles = @(
+  'code/controllers/admin.dm',
+  'code/controllers/failsafe.dm',
+  'code/controllers/master.dm',
+  'code/controllers/subsystem/timer.dm',
+  'code/modules/admin/view_variables/reference_tracking.dm',
+  'code/modules/unit_tests/find_reference_sanity.dm'
+)
+
+function Add-GlobalVarsNullGuards {
+  param([string]$Path)
+  $text = [IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8)
+  $nl = if ($text -match "`r`n") { "`r`n" } else { "`n" }
+  $pat = '(?m)^([ \t]*)for\s*\(\s*var/(\w+)\s+in\s+global\.vars\s*\)[ \t]*\r?\n'
+  $loopMatches = [regex]::Matches($text, $pat)
+  if ($loopMatches.Count -eq 0) { return 0 }
+  $changed = 0
+  for ($i = $loopMatches.Count - 1; $i -ge 0; $i--) {
+    $m = $loopMatches[$i]
+    $var = $m.Groups[2].Value
+    $after = $text.Substring($m.Index + $m.Length)
+    $guardPat = '^[ \t]*if\s*\(\s*isnull\(\s*' + [regex]::Escape($var) + '\s*\)\s*\)'
+    if ($after -match $guardPat) { continue }
+    $ind = $m.Groups[1].Value
+    $guard = $ind + "`tif(isnull($var))$nl" + $ind + "`t`tcontinue$nl"
+    $text = $text.Insert($m.Index + $m.Length, $guard)
+    $changed++
+  }
+  if ($changed -gt 0) {
+    [IO.File]::WriteAllText($Path, $text, (New-Object Text.UTF8Encoding($false)))
+  }
+  return $changed
+}
+
+function Test-GlobalVarsNullGuards {
+  param([string]$Path)
+  $text = [IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8)
+  $pat = '(?m)^([ \t]*)for\s*\(\s*var/(\w+)\s+in\s+global\.vars\s*\)[ \t]*\r?\n'
+  foreach ($m in [regex]::Matches($text, $pat)) {
+    $var = $m.Groups[2].Value
+    $after = $text.Substring($m.Index + $m.Length)
+    $guardPat = '^[ \t]*if\s*\(\s*isnull\(\s*' + [regex]::Escape($var) + '\s*\)\s*\)'
+    if ($after -notmatch $guardPat) { return $false }
+  }
+  return $true
+}
 
 $living = Join-Path $SrcDir 'code/modules/mob/living/living.dm'
 $vv     = Join-Path $SrcDir 'code/modules/admin/view_variables/view_variables.dm'
@@ -75,7 +127,22 @@ if ($t2 -match 'var/datum/cached\s*=\s*vv_refs\[dmrun_vv_lookup_ref\]') {
   }
 }
 
-# ---------- 3. 自检 ----------
+# ---------- 3. BYOND 516.1692+：global.vars 空键回归 ----------
+foreach ($rel in $globalVarsFiles) {
+  $f = Join-Path $SrcDir $rel
+  if (-not (Test-Path $f)) {
+    Write-Host "  [skip] $rel 不存在"
+    continue
+  }
+  $n = Add-GlobalVarsNullGuards $f
+  if ($n -gt 0) {
+    Write-Host "  [ok] ${rel}: 已给 $n 处 global.vars 遍历补 isnull 跳过"
+  } else {
+    Write-Host "  [skip] $rel 无需补 global.vars null 守卫"
+  }
+}
+
+# ---------- 4. 自检 ----------
 # 判据是"已知的坏模式不再存在"，无论它是被本脚本改掉的，还是上游自己修好的。
 $lAfter = [IO.File]::ReadAllText($living, [Text.Encoding]::UTF8)
 $vAfter = [IO.File]::ReadAllText($vv, [Text.Encoding]::UTF8)
@@ -84,5 +151,11 @@ if ($lAfter -match '(?m)^#ifdef DMRUN\r?\n\s*if\(emit_bump_signals\)\r?\n#endif'
 }
 if (($vAfter -match '(?m)^\s*if\(isdatum\(cached\) && QDELETED\(cached\)\)') -and ($vAfter -notmatch 'var/datum/cached\s*=\s*vv_refs\[dmrun_vv_lookup_ref\]')) {
   throw '自检失败：view_variables.dm 里仍有未标注类型的 QDELETED(cached)'
+}
+foreach ($rel in $globalVarsFiles) {
+  $f = Join-Path $SrcDir $rel
+  if ((Test-Path $f) -and -not (Test-GlobalVarsNullGuards $f)) {
+    throw "自检失败：$rel 仍有未跳过 null 键的 global.vars 遍历"
+  }
 }
 Write-Host '  [verify] 编译补丁自检通过'

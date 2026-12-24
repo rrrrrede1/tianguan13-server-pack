@@ -25,7 +25,7 @@ on:
         required: false
         default: ''
       byond_version:
-        description: 'BYOND 版本覆盖（留空 = 用 dependencies.sh 的 516.1688；516.1692+ 有 global.vars 空键回归，不要用）'
+        description: 'BYOND 版本覆盖，如 516.1693（留空 = 用 dependencies.sh，并至少抬到 516.1693；global.vars 空键由 patch-compile.ps1 修复）'
         required: false
         default: ''
       server_name:
@@ -113,13 +113,13 @@ jobs:
             BYOND_MINOR="${BYOND_OVERRIDE##*.}"
           fi
 
-          # SPLURT 的 dependencies.sh 钉 516.1688，不套用天关13的 1693 下限。
-          # BYOND 516.1692+ 枚举 global.vars 时会带一个空键；Master.New() 里的
-          # `global.vars[global_var]` 因此 bad index，导致全局列表/子系统全部没初始化。
-          # 本仓库没有对 global.vars 循环做 null 键防护，所以默认必须用 516.1688。
-          if [ "$BYOND_MAJOR" = "516" ] && [ "$BYOND_MINOR" -ge 1692 ]; then
-            echo "::error::BYOND $BYOND_MAJOR.$BYOND_MINOR 会触发 global.vars 空键回归（516.1692+），请使用 dependencies.sh 的 516.1688；若要使用 516.1692+，必须先给所有遍历 global.vars 的循环补 null 跳过"
-            exit 1
+          # BYOND 516.1693：516.1690 修 64K 变量 ID bug，但引入 labeled-loop 回归；
+          # 1691/1692/1693 陆续修它，1693 是当前 516 系列最新版。
+          # 516.1692+ 还有 global.vars 枚举带 null 键的回归，由 patch-compile.ps1
+          # 在本步骤之后给六个 global.vars 遍历补 `if(isnull(key)) continue`。
+          if [ "$BYOND_MAJOR" = "516" ] && [ "$BYOND_MINOR" -lt 1693 ]; then
+            echo "NOTE: dependencies.sh 钉的是 $BYOND_MAJOR.$BYOND_MINOR，抬到 516.1693（64K 变量 bug + labeled-loop 回归修复；global.vars 空键由 patch-compile.ps1 修复）"
+            BYOND_MINOR=1693
           fi
           echo "byond_major=$BYOND_MAJOR" >> "$GITHUB_OUTPUT"
           echo "byond=$BYOND_MAJOR.$BYOND_MINOR" >> "$GITHUB_OUTPUT"

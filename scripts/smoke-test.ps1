@@ -13,7 +13,10 @@
 param(
   [Parameter(Mandatory = $true)][string]$PackageDir,
   [int]$Port = 1337,
-  [int]$TimeoutMinutes = 8
+  [int]$TimeoutMinutes = 8,
+  # 严格模式：拒绝"Master 初始化失败但仍打印 Initializations complete"的假阳性。
+  # 默认关闭，避免改变已有天关13流水线的行为；SPLURT 工作流显式开启。
+  [switch]$StrictStartup
 )
 
 $ErrorActionPreference = 'Stop'
@@ -45,6 +48,7 @@ $p = Start-Process -FilePath $dd `
 
 $deadline = (Get-Date).AddMinutes($TimeoutMinutes)
 $ok = $false
+$failureReason = $null
 $lastSize = -1
 while ((Get-Date) -lt $deadline) {
   Start-Sleep -Seconds 5
@@ -61,9 +65,38 @@ while ((Get-Date) -lt $deadline) {
     if ($size -ne $lastSize) { $lastSize = $size }
     $hit = Select-String -Path $log -Pattern 'Initializations complete' | Select-Object -First 1
     if ($hit) {
-      $ok = $true
       # ⚠️ 必须现在就取到这一行：下面清理阶段会删掉 data\server.log（run #17 就是在这里炸的）
       $successLine = $hit.Line.Trim()
+      if ($StrictStartup) {
+        $initSeconds = -1
+        $tm = [regex]::Match($successLine, 'within\s+([0-9.]+)\s+second')
+        if ($tm.Success) { $initSeconds = [double]$tm.Groups[1].Value }
+
+        # 只要 Master 初始化失败、子系统列表为空，它也会走到 master.dm 末尾打印
+        # "Initializations complete within 0.00... seconds!"，所以不能只认这一行。
+        $fatalPatterns = @(
+          'Runtime in code/controllers/master\.dm',
+          'Runtime in code/controllers/configuration/configuration\.dm.*current_map',
+          'Cannot read null\.initialized',
+          'Cannot execute null\.load tgs info',
+          'Unable to detect all global initialization procs'
+        )
+        $fatalHit = $null
+        foreach ($pat in $fatalPatterns) {
+          $m = Select-String -Path $log -Pattern $pat | Select-Object -First 1
+          if ($m) { $fatalHit = $m; break }
+        }
+        if ($fatalHit) {
+          $failureReason = "启动日志命中致命模式：$($fatalHit.Line.Trim())"
+          break
+        }
+        if ($initSeconds -lt 5) {
+          $failureReason = "Initializations complete 只用了 $initSeconds 秒，疑似 Master 没有真正初始化子系统"
+          break
+        }
+      }
+
+      $ok = $true
       $ambienceErrors = (Select-String -Path $log -Pattern 'play_ambience failed' | Measure-Object).Count
       break
     }
@@ -110,6 +143,7 @@ if (-not $ok) {
   Write-Host '---- console err ----'
   $err = Join-Path $pkg 'data\console-err.log'
   if (Test-Path $err) { Get-Content $err -Tail 40 }
+  if ($failureReason) { throw "SMOKE TEST FAILED: $failureReason" }
   throw 'SMOKE TEST FAILED: did not see "Initializations complete"'
 }
 

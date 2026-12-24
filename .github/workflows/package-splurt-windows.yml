@@ -25,7 +25,7 @@ on:
         required: false
         default: ''
       byond_version:
-        description: 'BYOND 版本覆盖，如 516.1693（留空 = 用 dependencies.sh，并至少抬到 516.1693）'
+        description: 'BYOND 版本覆盖（留空 = 用 dependencies.sh 的 516.1688；516.1692+ 有 global.vars 空键回归，不要用）'
         required: false
         default: ''
       server_name:
@@ -113,14 +113,13 @@ jobs:
             BYOND_MINOR="${BYOND_OVERRIDE##*.}"
           fi
 
-          # 编译器下限 516.1693，两个原因：
-          #  1) 516.1690 修了"全局/静态变量超过 64K 时变量 ID 变无效"的 bug —— 上游仍钉 516.1689，
-          #     代码量增长后在 2026-12-23 撞出假错误 "banned_edits: invalid variable"；
-          #  2) 但 516.1690 又引入了 labeled-loop 回归（"label must be associated with a loop"），
-          #     1691/1692/1693 陆续修它，1693 是当前 516 系列最新版。
-          if [ "$BYOND_MAJOR" = "516" ] && [ "$BYOND_MINOR" -lt 1693 ]; then
-            echo "NOTE: dependencies.sh 钉的是 $BYOND_MAJOR.$BYOND_MINOR，抬到 516.1693（64K 变量 bug + labeled-loop 回归修复）"
-            BYOND_MINOR=1693
+          # SPLURT 的 dependencies.sh 钉 516.1688，不套用天关13的 1693 下限。
+          # BYOND 516.1692+ 枚举 global.vars 时会带一个空键；Master.New() 里的
+          # `global.vars[global_var]` 因此 bad index，导致全局列表/子系统全部没初始化。
+          # 本仓库没有对 global.vars 循环做 null 键防护，所以默认必须用 516.1688。
+          if [ "$BYOND_MAJOR" = "516" ] && [ "$BYOND_MINOR" -ge 1692 ]; then
+            echo "::error::BYOND $BYOND_MAJOR.$BYOND_MINOR 会触发 global.vars 空键回归（516.1692+），请使用 dependencies.sh 的 516.1688；若要使用 516.1692+，必须先给所有遍历 global.vars 的循环补 null 跳过"
+            exit 1
           fi
           echo "byond_major=$BYOND_MAJOR" >> "$GITHUB_OUTPUT"
           echo "byond=$BYOND_MAJOR.$BYOND_MINOR" >> "$GITHUB_OUTPUT"
@@ -489,7 +488,7 @@ jobs:
       # ---------- 7. 冒烟测试：真启动一次，等 Initializations complete ----------
       - name: Smoke test (real boot)
         shell: pwsh
-        run: ./pack/scripts/smoke-test.ps1 -PackageDir "${{ env.OUT_DIR }}"
+        run: ./pack/scripts/smoke-test.ps1 -PackageDir "${{ env.OUT_DIR }}" -StrictStartup
 
       # ---------- 8. 打包 + 源码归档（AGPL） + 校验和 ----------
       - name: Zip package & source

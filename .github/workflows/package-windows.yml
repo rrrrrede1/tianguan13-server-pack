@@ -1,10 +1,9 @@
-name: Package Windows server
+name: Package Windows server (Idle Station)
 
-# 事件触发（不用 cron —— 本环境已实测 schedule 不可靠）：
-#   1) 往源码仓库打 tag（server-*）→ 自动打包并发布 Release
-#   2) 手动 Run workflow，指定任意 commit/tag/branch → 只产出构件（填了 release_tag 才发 Release）
+# 触发方式：只使用 workflow_dispatch 手动触发。
+# 指定任意 commit/tag/branch → 只产出构件；填写 release_tag 才发布 Release。
 #
-# 设计前提（都是实测得来的，见 tianguan13-manual-packaging-guide.md）：
+# 设计前提：
 # - 构建必须跑在 Windows runner：用 Windows 版 BYOND 的 dm.exe/dreamdaemon.exe，
 #   仓库里自带的 rust_g.dll / dreamluau.dll / auxlua.dll 也只能在 Windows 上用。
 # - DM 编译必须带 -DCBT 且在 .dme 之前（build.ts 已正确处理，别绕过它手敲 dm.exe）。
@@ -18,15 +17,15 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: '要打包的 commit / tag / branch（源码仓库 rrrrrede1/Tianguan13）'
+        description: '要打包的 commit / tag / branch（源码仓库 IdleStation13/Idle13）'
         required: true
         default: 'main'
       release_tag:
-        description: '发布成 Release 用的 tag（留空 = 只上传 Artifact）'
+        description: '发布成 Release 用的 tag，例如 idle-2026-12-26（留空 = 只上传 Artifact；裁剪只处理 idle-*）'
         required: false
         default: ''
       debug_lobby:
-        description: '大厅诊断：注入 TG-DIAG 日志并把生成的大厅 HTML 落盘（日常构建请留 false）'
+        description: '大厅诊断：注入 IDLE-DIAG 日志并把生成的大厅 HTML 落盘（日常构建请留 false）'
         required: false
         type: boolean
         default: false
@@ -37,12 +36,7 @@ on:
       server_name:
         description: '服务器显示名（写进 config.txt 的 SERVERNAME）'
         required: false
-        default: '天关13 本地测试服'
-  push:
-    tags: ['server-*']
-  # 主仓库（源码）更新时由 CT124 同步器发来的事件，payload 里带精确 sha
-  repository_dispatch:
-    types: [source-updated]
+        default: 'Idle Station 本地测试服'
 
 permissions:
   contents: write
@@ -52,8 +46,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  SOURCE_REPO: rrrrrede1/Tianguan13
-  OUT_DIR: out/TianGuan13_Server
+  SOURCE_REPO: IdleStation13/Idle13
+  OUT_DIR: out/Idle13_Server
 
 jobs:
   package:
@@ -67,7 +61,7 @@ jobs:
         id: src
         shell: bash
         env:
-          REQ_REF: ${{ github.event.client_payload.sha || inputs.ref || 'main' }}
+          REQ_REF: ${{ inputs.ref || 'main' }}
         run: |
           # 注意：这里刻意不用 "curl | grep -m1 | cut" 这种管道 —— grep -m1 提前退出会
           # 让 curl 收到 SIGPIPE 而以 (23) 失败，在 pipefail 下整步直接中止（已实测）
@@ -164,7 +158,7 @@ jobs:
           for ($i = 1; $i -le 6; $i++) {
             try {
               Write-Host "GET $url (attempt $i)"
-              Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing -Headers @{ 'User-Agent' = 'tianguan13-ci/1.0' }
+              Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing -Headers @{ 'User-Agent' = 'idle13-ci/1.0' }
               break
             } catch {
               Write-Warning "attempt $i failed: $($_.Exception.Message)"
@@ -252,17 +246,17 @@ jobs:
           if ($pub -lt 10) { throw "tgui bundles missing (public has $pub files, expected 16)" }
           if (-not (Test-Path tgui\packages\tgfont\dist\tgfont.css)) { throw "tgfont.css missing" }
 
-      # ---------- 4.5 修大厅：让"天关大厅"不被同路径重定义覆盖 ----------
+      # ---------- 4.5 修大厅：让"Idle Station 大厅"不被同路径重定义覆盖 ----------
       # 实测：modular_zzplurt 里 5 行的 get_title_html() 在 .dme 中编译更晚，
-      # 会把 modular_skyrat 那份 561 行的天关大厅整段覆盖，且 ..() 取不到父实现 → 大厅空白。
+      # 会把 modular_skyrat 那份 561 行的 Idle Station 大厅整段覆盖，且 ..() 取不到父实现 → 大厅空白。
       # 补丁只改工作区里的 src/，源码仓库保持零差异。
       - name: Patch lobby title screen
         shell: pwsh
         env:
-          TG_LOBBY_DEBUG: ${{ inputs.debug_lobby }}
+          IDLE_LOBBY_DEBUG: ${{ inputs.debug_lobby }}
         run: |
           $extra = @()
-          if ("$env:TG_LOBBY_DEBUG" -eq 'true') { $extra = @('-Diagnostics'); Write-Host '大厅诊断已开启（会写 TG-DIAG 日志 + data/tg_lobby_debug.html）' }
+          if ("$env:IDLE_LOBBY_DEBUG" -eq 'true') { $extra = @('-Diagnostics'); Write-Host '大厅诊断已开启（会写 IDLE-DIAG 日志 + data/idle_lobby_debug.html）' }
           ./pack/scripts/patch-lobby.ps1 -SrcDir src @extra
 
       # ---------- 4.6 修上游编译错误（不改上游仓库） ----------
@@ -385,7 +379,7 @@ jobs:
           # 6.3 配置（注意：仓库的 config.txt 里没有 SERVERNAME / I18N_SERVER_LOCALE，必须追加）
           Copy-Item src\config $out\config -Recurse -Force
           $cfg = Join-Path $out 'config\config.txt'
-          $name = if ("${{ inputs.server_name }}") { "${{ inputs.server_name }}" } else { "天关13 本地测试服" }
+          $name = if ("${{ inputs.server_name }}") { "${{ inputs.server_name }}" } else { "Idle Station 本地测试服" }
           Add-Content -Path $cfg -Value "`r`nSERVERNAME $name`r`nI18N_SERVER_LOCALE zh-Hans" -Encoding UTF8
 
           # 6.4 启动脚本
@@ -511,8 +505,8 @@ jobs:
         shell: pwsh
         run: |
           $short = "${{ steps.deps.outputs.short }}"
-          $name  = "TianGuan13-Server-$short-win64.zip"
-          $src   = "TianGuan13-Source-$short.zip"
+          $name  = "Idle13-Server-$short-win64.zip"
+          $src   = "Idle13-Source-$short.zip"
           $root  = (Get-Location).Path
 
           # 兜底：万一还有 dd/dreamdaemon 残留，先清掉；再把运行时产物删一遍
@@ -555,26 +549,26 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: TianGuan13-Server-${{ steps.deps.outputs.short }}
+          name: Idle13-Server-${{ steps.deps.outputs.short }}
           path: |
-            TianGuan13-Server-*.zip
-            TianGuan13-Source-*.zip
+            Idle13-Server-*.zip
+            Idle13-Source-*.zip
             SHA256SUMS.txt
           retention-days: 14
 
       # ---------- 9. 决定发布标签 ----------
-      # 手动跑：只有填了 release_tag 才发；打 tag：用该 tag；dispatch（上游更新）：自动发 server-<短sha>
+      # 仅手动：填写 release_tag 才发布；留空只上传 Artifact
       - name: Decide release tag
         id: rel
         shell: bash
         run: |
           set -euo pipefail
           tag="${{ inputs.release_tag }}"
-          if [ -z "$tag" ] && [ "${{ github.event_name }}" = "repository_dispatch" ]; then
-            tag="server-${{ steps.deps.outputs.short }}"
-          fi
-          if [ -z "$tag" ] && [ "${{ github.event_name }}" = "push" ]; then
-            tag="${{ github.ref_name }}"
+          if [ -n "$tag" ]; then
+            case "$tag" in
+              idle-*) ;;
+              *) echo "::error::release_tag must start with idle- (legacy server-* releases are kept as archive)"; exit 1 ;;
+            esac
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           if [ -z "$tag" ]; then echo "release tag = (none) → 只上传 Artifact"; else echo "release tag = $tag"; fi
@@ -585,7 +579,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.rel.outputs.tag }}
-          name: 天关13 一键包 · ${{ steps.deps.outputs.datetag }} · ${{ steps.deps.outputs.short }}
+          name: Idle Station 一键包 · ${{ steps.deps.outputs.datetag }} · ${{ steps.deps.outputs.short }}
           make_latest: true
           body: |
             Windows 一键开服包（自带 BYOND 引擎，解压双击 `start_server.bat`）
@@ -596,17 +590,17 @@ jobs:
             - 触发方式：`${{ github.event_name }}`
             - 校验：见 `SHA256SUMS.txt`
 
-            ⚠️ **这里是"每次上游更新都新增一条"的发布页**：带 `Latest` 徽章的就是最新版；
+            ⚠️ 本包为 **Idle Station** 的 Windows 一键开服包；带 `Latest` 徽章的就是最新版。
             也可以永远用这个固定地址拿最新版：
             `${{ github.server_url }}/${{ github.repository }}/releases/latest`
             旧版本都保留在下面，需要回滚时按 commit 挑即可。
 
             ⚠️ 玩家连接仍需自行安装 BYOND 客户端（包内 `byond\bin\dreamseeker.exe` 仅用于本机测试）。
-            ⚠️ 许可 AGPL-3.0：源码归档 `TianGuan13-Source-*.zip` 与本包同页提供。
+            ⚠️ 许可 AGPL-3.0：源码归档 `Idle13-Source-*.zip` 与本包同页提供。
             ⚠️ 非官方社区包，与上游无隶属关系。
           files: |
-            TianGuan13-Server-*.zip
-            TianGuan13-Source-*.zip
+            Idle13-Server-*.zip
+            Idle13-Source-*.zip
             SHA256SUMS.txt
           fail_on_unmatched_files: true
 
@@ -625,7 +619,7 @@ jobs:
             Authorization          = "Bearer $env:GH_TOKEN"
             Accept                 = 'application/vnd.github+json'
             'X-GitHub-Api-Version' = '2022-11-28'
-            'User-Agent'           = 'tianguan13-pack'
+            'User-Agent'           = 'idle13-pack'
           }
           $api = "https://api.github.com/repos/$($env:GITHUB_REPOSITORY)"
 
@@ -641,9 +635,9 @@ jobs:
 
             # 排序依据必须是 published_at。这些 release 的 created_at 可能是同一个值
             # （取自 tag），按它排序顺序随机，裁剪结果不可预测。
-            $published = @($all | Where-Object { -not $_.draft } |
+            $published = @($all | Where-Object { -not $_.draft -and $_.tag_name -like 'idle-*' } |
                            Sort-Object -Property @{ Expression = { $_.published_at }; Descending = $true })
-            Write-Host ("现有 {0} 条版本，保留最近 {1} 条（本次发布：{2}）" -f $published.Count, $keep, $protect)
+            Write-Host ("现有 {0} 条 idle-* 版本，保留最近 {1} 条（本次发布：{2}）；旧 server-*/splurt-* 不裁剪" -f $published.Count, $keep, $protect)
 
             $keepSet = @($published | Select-Object -First $keep)
             if ($protect -and @($keepSet | Where-Object { $_.tag_name -eq $protect }).Count -eq 0) {

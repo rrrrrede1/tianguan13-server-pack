@@ -8,52 +8,46 @@
 
 ## 一、触发方式
 
+本打包仓库**只使用手动触发**（`workflow_dispatch`），不再监听源码仓库推送或 `repository_dispatch`。
+
 | 方式 | 结果 |
 |---|---|
-| 同步节点 `repository_dispatch`（`event_type` 为 `source-updated`，payload 携带完整 sha） | 构建并发布 `server-<短sha>` 版本 |
 | Actions 手动运行，`ref` 填分支 / tag / 完整或短 sha，`release_tag` 留空 | 仅上传 Artifact，不发布版本 |
-| Actions 手动运行并填写 `release_tag` | 构建并发布到指定 tag |
-| 向本仓库推送 `server-*` 形式的 tag | 构建并发布，源码 ref 取 `main` |
+| Actions 手动运行并填写 `release_tag`（必须以 `idle-` 开头，例如 `idle-2026-12-26`） | 构建并发布到指定 tag |
 
 手动运行且不填 `release_tag` 时不会产生版本记录，适合验证改动。
 
-手动运行时另有一个 `debug_lobby` 选项，默认关闭。开启后会在构建期向大厅代码注入诊断日志，并将生成的大厅页面写入 `data/tg_lobby_debug.html`，用于排查大厅界面的显示问题。
+`release_tag` 只允许 `idle-*`。旧的 `server-*` 发布保留为历史归档，不参与裁剪；`package-splurt-windows.yml` 的 `splurt-*` 发布也不会被本工作流裁剪。
+
+手动运行时另有一个 `debug_lobby` 选项，默认关闭。开启后会在构建期向大厅代码注入诊断日志，并将生成的大厅页面写入 `data/idle_lobby_debug.html`，用于排查大厅界面的显示问题。
 
 ---
 
-## 二、上游同步
+## 二、上游同步与 0 差异镜像
 
-### 2.1 同步节点
+### 2.1 构建源与镜像
 
-构建不使用 GitHub 的 `schedule` 定时触发。该机制在当前网络环境下未能稳定生效，因此上游变更由一台独立的同步节点探测。
+- **打包构建源**：`IdleStation13/Idle13`，由 `package-windows.yml` 手动指定分支或提交构建。
+- **0 差异参考镜像**：`rrrrrede1/Tianguan13`，继续保持与上游一致，仅用于对照和回移审核，不触发本仓库构建。
+- **SPLURT 构建源**：`sernseek/S.P.L.U.R.T-tg`，由单独的 `package-splurt-windows.yml` 手动触发，保持独立。
 
-同步节点（下称 CT124）是维护者自建的内网 LXC 容器，运行在 Proxmox 宿主机上，Debian 12，1 核 / 512 MB，由 DHCP 分配地址，不对外提供任何入站服务。它属于维护者的私人基础设施，与本项目相互独立，其他部署方无需具备。
+### 2.2 CT124 的替代方式
 
-### 2.2 每轮执行的动作
+CT124 同步节点已停用，旧同步脚本已删除。0 差异镜像的同步由 GitHub Actions 工作流 `sync-zero-diff.yml` 接管：
 
-容器内以 root crontab 每 10 分钟调度一次 `tianguan-sync.sh`，调度器提供文件锁与运行日志。每轮依次执行：
+- 每 15 分钟检查一次上游 `TianguanStation/Tianguan13` 与镜像 `rrrrrede1/Tianguan13` 的 `main`
+- 两者不一致时调用 GitHub 的 `merge-upstream` API
+- 只同步镜像，**不触发打包**
+- 需要在本仓库配置 `SYNC_TOKEN` secret（fine-grained PAT，对镜像仓库有 `Contents: write`；如上游改工作流，还需要相应工作流权限）
 
-1. **读取上游最新提交**：优先请求 `api.github.com`，公开的 atom feed 作为兜底。该网络环境下 `github.com` 的连接不稳定，而 API 端点正常。
-2. **同步 fork**：若与记录的 `last-upstream-sha` 不一致，调用 `merge-upstream` 使 fork 快进到上游，效果等同于网页端的 Sync fork。fork 因此长期与上游保持一致。
-3. **触发构建**：若与记录的 `last-dispatched-sha` 不一致，向本仓库发送 `repository_dispatch`，事件类型为 `source-updated`，payload 携带完整的 40 位 sha。工作流据此检出对应提交。
+### 2.3 手动构建
 
-### 2.3 状态与重试
+需要发布时，在 Actions 里手动运行 `package-windows.yml`：
 
-两个 sha 分别记录在 `last-upstream-sha` 与 `last-dispatched-sha` 中：
+- 验证改动：`ref` 填分支/提交，`release_tag` 留空，只下载 Artifact
+- 正式发布：`release_tag` 填 `idle-*`，生成 Release 与源码归档
 
-- 派发失败时不写入 `last-dispatched-sha`，下一轮自动重试
-- 派发成功后两者一致，不会重复触发构建
-- 同步冲突（HTTP 409）同样不记录状态，下一轮重试；日志中会注明该情况需要人工介入一次
-
-### 2.4 凭据
-
-同步节点使用一个 fine-grained token，仅存放于容器内 `/root/.config/tianguan-sync/token`（`0600`，root 所有），有效期 90 天。所需权限为两个仓库的 `Contents: write`：更新 fork 与发送 `repository_dispatch` 均依赖该权限。宿主机其他目录不保存任何凭据。
-
-### 2.5 脚本
-
-`scripts/tianguan-sync.sh` 即上述同步脚本的实现，随仓库保留，便于复刻同一套自动化流程。脚本中的仓库地址、状态目录与凭据路径均可由环境变量覆盖，默认值为当前部署所使用的取值。
-
-该脚本不参与构建，也不会进入发布包。不具备同步节点时，通过 Actions 手动运行或自行实现第 2、3 步即可完成同样的触发。
+0 差异镜像同步和打包发布是两条独立链路，不会自动串联。
 
 ---
 
@@ -84,17 +78,17 @@
 上游的 `tgstation.dme` 编译了三份标题界面实现，且定义了同名的过程，后编译者覆盖先编译者：
 
 ```
-modular_skyrat/modules/title_screen/...          天关定制大厅，564 行
+modular_skyrat/modules/title_screen/...          当前使用的 13 大厅，564 行
 modular_zubbers/.../title_screen_subsystem.dm
 modular_zzplurt/.../new_player/title_screen_html.dm   最后编译
 ```
 
-`modular_zzplurt` 中的这份实现仅五行，重新定义了 `get_title_html()`，会整段覆盖天关大厅的界面代码；其中的 `..()` 只能解析到父类型 `/mob`，该类型并无此过程，于是返回空值，大厅页面因此渲染为空白。编译器对此不产生任何警告，构建仍报告 `0 errors`。
+`modular_zzplurt` 中的这份实现仅五行，重新定义了 `get_title_html()`，会整段覆盖当前大厅的界面代码；其中的 `..()` 只能解析到父类型 `/mob`，该类型并无此过程，于是返回空值，大厅页面因此渲染为空白。编译器对此不产生任何警告，构建仍报告 `0 errors`。
 
 `scripts/patch-lobby.ps1` 在编译前修改工作区内的 `src/`，不涉及源码仓库：
 
-1. 将 `modular_zzplurt` 中的定义更名为 `tg_lobby_suppressed()`，保留其"启动阶段或载入画面显示期间不展示大厅"的原意，并在天关版 `get_title_html()` 开头调用该判断
-2. 移除侧栏展示图。天关仓库中没有横幅尺寸的素材，仅有一枚 32×32 的标志，原逻辑会回落到 SPLURT 的加载图
+1. 将 `modular_zzplurt` 中的定义更名为 `idle_lobby_suppressed()`，保留其"启动阶段或载入画面显示期间不展示大厅"的原意，并在 Idle Station 版 `get_title_html()` 开头调用该判断
+2. 移除侧栏展示图。上游仓库中没有横幅尺寸的素材，仅有一枚 32×32 的标志，原逻辑会回落到 SPLURT 的加载图
 3. 主菜单背景改为纯色黑，替代原先使用的 SPLURT 背景图
 
 脚本可重复执行，第二次运行会跳过已完成的部分，并在结束时自检改动结果。
@@ -150,8 +144,8 @@ modular_zzplurt/.../new_player/title_screen_html.dm   最后编译
 # 假定源码已检出到 .\src
 $env:DM_EXE = "C:\path\to\byond\bin\dm.exe"
 bun tools/build/build.ts dm
-bash tools/deploy.sh ../out/TianGuan13_Server
-./scripts/smoke-test.ps1 -PackageDir out/TianGuan13_Server
+bash tools/deploy.sh ../out/Idle13_Server
+./scripts/smoke-test.ps1 -PackageDir out/Idle13_Server
 ```
 
 编译必须带 `-DCBT`，且该参数需位于 `tgstation.dme` 之前，否则编译器会静默忽略，产物中电脑与控制台图标显示为错误占位图。`launcher/build_server.bat` 已按正确顺序编写。
@@ -161,13 +155,12 @@ bash tools/deploy.sh ../out/TianGuan13_Server
 ## 八、目录结构
 
 ```
-.github/workflows/package-windows.yml   构建流水线
-docs/BUILD.md                           本文
-scripts/patch-lobby.ps1                 编译前的大厅补丁
-scripts/smoke-test.ps1                  启动验证脚本
-scripts/tianguan-sync.sh                上游同步脚本（不参与构建）
-launcher/start_server.bat               启动服务器并跟踪日志
-launcher/stop_server.bat                停止服务器与 BYOND 后台进程
-launcher/setup_admin.bat                添加管理员
-launcher/build_server.bat               修改源码后重新编译
+.github/workflows/package-windows.yml         Idle Station 构建流水线（手动）
+.github/workflows/package-splurt-windows.yml  SPLURT 独立构建流水线（手动）
+.github/workflows/sync-zero-diff.yml          0 差异参考镜像同步（不触发构建）
+docs/BUILD.md                                 本文
+scripts/patch-lobby.ps1                       编译前的大厅补丁
+scripts/smoke-test.ps1                        启动验证脚本
+launcher/                                      Idle Station 启动器
+launcher_splurt/                               SPLURT 启动器
 ```

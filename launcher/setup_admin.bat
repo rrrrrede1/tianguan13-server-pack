@@ -1,5 +1,5 @@
 @echo off
-title TianGuan13 Add Admin
+title Idle Station Add Admin
 setlocal
 set "ADMINS=%~dp0config\admins.txt"
 

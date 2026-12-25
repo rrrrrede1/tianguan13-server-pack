@@ -575,7 +575,7 @@ jobs:
             - 校验：见 `SHA256SUMS.txt`
 
             ⚠️ 本工作流只在手动填了 `release_tag` 时发布；标签建议用 `splurt-server-<短sha>`，
-            裁剪步骤只处理 `splurt-*`，不会动天关13 的 Release。
+            裁剪步骤只处理 `splurt-*`，不会动 Idle Station 的 Release。
 
             ⚠️ 玩家连接仍需自行安装 BYOND 客户端（包内 `byond\bin\dreamseeker.exe` 仅用于本机测试）。
             ⚠️ 许可 AGPL-3.0：源码归档 `SPLURT-Source-*.zip` 与本包同页提供。
@@ -621,7 +621,7 @@ jobs:
 
             # 排序依据必须是 published_at。这些 release 的 created_at 可能是同一个值
             # （取自 tag），按它排序顺序随机，裁剪结果不可预测。
-            # 只裁剪 SPLURT 的版本，避免误删同一仓库里的天关13 Release。
+            # 只裁剪 SPLURT 的版本，避免误删同一仓库里的 Idle Station Release。
             $published = @($all | Where-Object { -not $_.draft -and $_.tag_name -like 'splurt-*' } |
                            Sort-Object -Property @{ Expression = { $_.published_at }; Descending = $true })
             Write-Host ("现有 {0} 条版本，保留最近 {1} 条（本次发布：{2}）" -f $published.Count, $keep, $protect)

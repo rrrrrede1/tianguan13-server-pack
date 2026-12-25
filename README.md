@@ -1,13 +1,26 @@
-# 天关13 · Windows 一键开服包
+# Idle Station · Windows 一键开服包
 
-> 基于 [TianguanStation/Tianguan13](https://github.com/TianguanStation/Tianguan13) 自动构建。
-> 已编译好的服务器 + 便携 BYOND 引擎 + 官方全量汉化（zh-Hans），解压即玩。
+> 基于 [IdleStation13/Idle13](https://github.com/IdleStation13/Idle13) 由 GitHub Actions 构建。
+> 已编译好的服务器 + 便携 BYOND 引擎 + 中文运行时，解压即玩。
 
-## ⬇ [下载最新版](https://github.com/rrrrrede1/tianguan13-server-pack/releases/latest)
+## ⬇ [下载最新版](../../releases/latest)
 
-[所有版本](https://github.com/rrrrrede1/tianguan13-server-pack/releases)　·　[上游仓库](https://github.com/TianguanStation/Tianguan13)　·　[构建说明](docs/BUILD.md)
+[所有版本](../../releases)　·　[上游仓库](https://github.com/IdleStation13/Idle13)　·　[构建说明](docs/BUILD.md)
 
 > 带 `Latest` 徽章的那条就是最新版；`.../releases/latest` 这个地址永远指向最新。
+
+---
+
+## 为什么这个仓库改成 Idle Station 专用
+
+原 13 上游已经停止 13 服务器并转向 **13.5 / DMStudio**。DMStudio 自带世界构建、本地世界、服主控制台、DMI/GAGS/DMM 工坊等工具，也提供一键开服与桌面客户端；继续为原 13 上游维护一套独立的 13 打包器已经没有意义。
+
+Idle Station 延续的是 **原版 BYOND 13** 线，仍然需要一个“下载、解压、双击启动”的便携开服包，因此本仓库被重新用于 Idle Station。
+
+- 本包不是 13.5 / DMStudio 包。
+- 本包不使用 dmrun，也不依赖 DMStudio。
+- 旧的 13 上游 Release 会保留为历史归档，不再更新。
+- 本包是非官方社区包，与任何上游项目没有隶属关系，也未获得其背书。
 
 ---
 
@@ -15,7 +28,7 @@
 
 一份**解压就能跑的 SS13 私服**，适合：
 
-- 想体验天关13 中文内容 / 玩法更新的玩家
+- 想体验 Idle Station 中文内容 / 13 线玩法更新的玩家
 - 想自己测试某个功能、某张地图、某套配置的人
 - 想拉几个朋友开个局域网 / 公网小服的人
 
@@ -30,13 +43,13 @@
 | `strings/`、`icons/`、`sound/`、`_maps/` | 中文翻译库、图标、音效、地图 |
 | `start_server.bat`、`stop_server.bat`、`setup_admin.bat` | 开服 / 停服 / 加管理员 |
 
-**这个包不含源码。** 需要源码请下同一 Release 里的 `TianGuan13-Source-*.zip`（AGPL 要求同页提供）。
+**这个包不含源码。** 需要源码请下同一 Release 里的 `Idle13-Source-*.zip`（AGPL 要求同页提供）。
 
 ---
 
 ## 二、快速开始（3 步）
 
-1. **解压**到任意目录，路径建议纯英文，例如 `D:\TianGuan13\`（部分工具在中文路径下会出问题）
+1. **解压**到任意目录，路径建议纯英文，例如 `D:\IdleStation\`（部分工具在中文路径下会出问题）
 2. 双击 **`start_server.bat`** 启动服务器
 3. 等窗口出现类似下面的字样就说明开好了（首次约 1–3 分钟）：
 
@@ -90,14 +103,14 @@
 
 | 配置项 | 本包默认 | 说明 |
 |---|---|---|
-| `SERVERNAME` | `天关13 本地测试服` | 服务器名（游戏顶部显示） |
+| `SERVERNAME` | `Idle Station 本地测试服` | 服务器名（游戏顶部显示） |
 | `I18N_SERVER_LOCALE` | `zh-Hans` | **全服中文开关**，改成 `en` 切英文 |
 | `ENABLE_LOCALHOST_RANK` | 开 | 本机连接自动给管理员 |
 | `LOBBY_COUNTDOWN` | `120` | 回合开始倒计时（秒） |
 | `I18N_CHAT_FALLBACK` | 关 | 对聊天里残留英文做自动替换，偶尔误翻，默认关 |
 | 端口 | `1337` | 在 `start_server.bat` 里改 `PORT=` 那行 |
 
-其它配置：`config\game_options.txt`（玩法）、`config\maps.txt`（地图）、`config\tianguan\`（天关专属数据）。
+其它配置：`config\game_options.txt`（玩法）、`config\maps.txt`（地图），以及上游保留的扩展配置目录。
 
 **默认不连数据库。** 玩法和存档都不需要它，正常开服不用管。也**不要**去 `config\dbconfig.txt` 里打开 `SQL_ENABLED`——没有建库的情况下每次登录都会刷报错。
 
@@ -107,8 +120,8 @@
 
 这个包不含源码。要改代码：
 
-1. 下载同一 Release 的 `TianGuan13-Source-*.zip`，把里面的源码解压到服务器目录（和 `tgstation.dmb` 同级）
-2. 用编辑器改 `code/`、`modular_tianguan/modules/` 等目录下的 `.dm`
+1. 下载同一 Release 的 `Idle13-Source-*.zip`，把里面的源码解压到服务器目录（和 `tgstation.dmb` 同级）
+2. 用编辑器改 `code/` 和上游模块目录下的 `.dm`
 3. **先停服**（否则编译会因 `.rsc` 被占用而失败），然后双击 `build_server.bat`
 4. 看到 `0 errors` 后重新开服
 
@@ -127,7 +140,7 @@ byond\bin\dm.exe -DCBT tgstation.dme
 ## 七、常见问题
 
 **Q：双击没反应 / 窗口一闪就没了？**
-路径里有中文或空格最常见，换到 `D:\TianGuan13` 这类路径。
+路径里有中文或空格最常见，换到 `D:\IdleStation` 这类路径。
 
 **Q：卡在开头，迟迟没有 `Initializations complete`？**
 首次启动要初始化地图、大气、光照，1–3 分钟正常。看命令窗口最后几行，报错会写在那里。
@@ -156,24 +169,28 @@ byond\bin\dm.exe -DCBT tgstation.dme
 **Q：为什么界面还有零星英文？**
 官方翻译在持续更新，个别新增字符串可能还没翻译，属正常现象。
 
+**Q：为什么这个包不是 13.5 / DMStudio 包？**
+原 13 上游已经转向 13.5 和 DMStudio；本包服务的是仍走原版 BYOND 13 的 Idle Station。想用 13.5 请使用 DMStudio 工具链。
+
 ---
 
 ## 八、这个包相对上游做了什么
 
-包体由 GitHub Actions 自动构建，每一步都可追溯（构建细节见 [docs/BUILD.md](docs/BUILD.md)）。相对上游源码，打包时做了这些处理：
+包体由 GitHub Actions 构建，每一步都可追溯（构建细节见 [docs/BUILD.md](docs/BUILD.md)）。相对上游源码，打包时做了这些处理：
 
 1. **补运行库**：把 x86 VC++ 运行库和 DX9 的 `d3dx9_43.dll`/`D3DCompiler_43.dll` 打进 `byond\bin`，玩家端无需安装任何运行库
-2. **修大厅**：上游编译时 `modular_zzplurt` 里一份 5 行的同路径重定义会覆盖天关大厅的界面代码，导致大厅空白；打包时改名为不覆盖，并移除失效的侧栏展示图、主菜单背景改纯黑
+2. **修大厅**：避免 `modular_zzplurt` 里的同路径重定义覆盖当前大厅实现，并处理打包时的大厅显示问题
 3. **补运行时资源**：`html/`（状态面板的网页文件）、大厅图标、字体等——这些是运行时从磁盘读的，官方最小部署清单不包含
 4. **配置**：追加 `SERVERNAME` 与 `I18N_SERVER_LOCALE zh-Hans`
 5. **发版前冒烟**：每次构建都会真启动一次服务器，等到 `Initializations complete` 才打包
+
+本包不包含 dmrun 模块、dmrun 运行时或 13.5 专用内容。
 
 ---
 
 ## 九、许可
 
 - 上游代码以 **AGPL-3.0** 分发，全文见 [LICENSE](LICENSE)。
-- 对应源码在同一 Release 的 `TianGuan13-Source-*.zip` 里，请与二进制一同分发、保留版权声明。
-- 本包是非官方社区包，与上游无隶属关系，仅供个人 / 社区测试使用。
-
-游戏内容来自 [TianguanStation/Tianguan13](https://github.com/TianguanStation/Tianguan13)，及其上游的 /tg/station、Skyrat、Bubber、SPLURT 等社区。
+- 对应源码在同一 Release 的 `Idle13-Source-*.zip` 里，请与二进制一同分发、保留版权声明。
+- 本包是非官方社区包，与 [IdleStation13/Idle13](https://github.com/IdleStation13/Idle13) 及其上游项目没有隶属关系，也未获得其背书。
+- 游戏内容来自 [IdleStation13/Idle13](https://github.com/IdleStation13/Idle13) 及其上游社区。

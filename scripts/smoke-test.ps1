@@ -7,7 +7,7 @@
 #   日志第 2 行左右会出现 "World opened on network port 1337."
 #   首次初始化约 131 秒；这里给 8 分钟窗口。
 #
-# 用法：./scripts/smoke-test.ps1 -PackageDir out/TianGuan13_Server [-Port 1337] [-TimeoutMinutes 8]
+# 用法：./scripts/smoke-test.ps1 -PackageDir out/Idle13_Server [-Port 1337] [-TimeoutMinutes 8]
 
 [CmdletBinding()]
 param(
@@ -15,7 +15,7 @@ param(
   [int]$Port = 1337,
   [int]$TimeoutMinutes = 8,
   # 严格模式：拒绝"Master 初始化失败但仍打印 Initializations complete"的假阳性。
-  # 默认关闭，避免改变已有天关13流水线的行为；SPLURT 工作流显式开启。
+  # 默认关闭，避免改变已有Idle Station流水线的行为；SPLURT 工作流显式开启。
   [switch]$StrictStartup
 )
 

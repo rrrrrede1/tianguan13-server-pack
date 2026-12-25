@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-title TianGuan13 Server
+title Idle Station Server
 setlocal
 set "ROOT=%~dp0"
 set "DD=%ROOT%byond\bin\dreamdaemon.exe"
@@ -24,11 +24,11 @@ if not exist "%DMB%" (
 )
 
 echo ============================================================
-echo   TianGuan13 server
+echo   Idle Station server
 echo   This machine : byond://127.0.0.1:%PORT%
 echo   LAN players  : byond://YOUR-LAN-IP:%PORT%
 echo.
-echo   The server runs in its own window (TianGuan13 DreamDaemon).
+echo   The server runs in its own window (Idle Station DreamDaemon).
 echo   THIS window shows its live log (data\server.log).
 echo   Closing THIS window does NOT stop the server.
 echo   To stop the server: close the DreamDaemon window,
@@ -39,7 +39,7 @@ echo.
 if exist "%LOGF%" del "%LOGF%" >nul 2>&1
 
 echo [%date% %time%] starting DreamDaemon on port %PORT% ...
-start "TianGuan13 DreamDaemon (close this to stop the server)" "%DD%" "%DMB%" -port %PORT% -trusted -log "%LOGF%" -verbose
+start "Idle Station DreamDaemon (close this to stop the server)" "%DD%" "%DMB%" -port %PORT% -trusted -log "%LOGF%" -verbose
 
 echo [%date% %time%] waiting for the world to come up (first boot takes ~2-3 minutes) ...
 powershell -NoProfile -ExecutionPolicy Bypass -Command "while(-not (Test-Path '%LOGF%')){Start-Sleep -Milliseconds 500}; Get-Content -LiteralPath '%LOGF%' -Wait -Encoding UTF8"

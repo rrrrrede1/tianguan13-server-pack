@@ -1,5 +1,5 @@
 @echo off
-title TianGuan13 Rebuild
+title Idle Station Rebuild
 setlocal
 set "ROOT=%~dp0"
 set "DM=%ROOT%byond\bin\dm.exe"

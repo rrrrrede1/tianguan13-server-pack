@@ -1,10 +1,10 @@
 @echo off
 chcp 65001 >nul
-title TianGuan13 停止服务器
+title Idle Station 停止服务器
 setlocal
 
 echo ============================================================
-echo   正在停止天关13服务器
+echo   正在停止 Idle Station 服务器
 echo ============================================================
 echo.
 

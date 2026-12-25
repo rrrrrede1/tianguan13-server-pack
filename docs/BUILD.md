@@ -23,22 +23,21 @@
 
 ---
 
-## 二、上游同步与 0 差异镜像
+## 二、上游参考镜像与构建源
 
 ### 2.1 构建源与镜像
 
 - **打包构建源**：`IdleStation13/Idle13`，由 `package-windows.yml` 手动指定分支或提交构建。
-- **0 差异参考镜像**：`rrrrrede1/Tianguan13`，继续保持与上游一致，仅用于对照和回移审核，不触发本仓库构建。
+- **0 差异参考镜像**：`rrrrrede1/Tianguan13`，仅用于对照和回移审核，不触发本仓库构建。
 - **SPLURT 构建源**：`sernseek/S.P.L.U.R.T-tg`，由单独的 `package-splurt-windows.yml` 手动触发，保持独立。
 
-### 2.2 CT124 的替代方式
+### 2.2 参考镜像手动同步
 
-CT124 同步节点已停用，旧同步脚本已删除。0 差异镜像的同步由 GitHub Actions 工作流 `sync-zero-diff.yml` 接管：
+CT124 同步节点已关闭，旧同步脚本和自动同步 workflow 都已删除。参考镜像不再由本仓库自动更新：
 
-- 每 15 分钟检查一次上游 `TianguanStation/Tianguan13` 与镜像 `rrrrrede1/Tianguan13` 的 `main`
-- 两者不一致时调用 GitHub 的 `merge-upstream` API
-- 只同步镜像，**不触发打包**
-- 需要在本仓库配置 `SYNC_TOKEN` secret（fine-grained PAT，对镜像仓库有 `Contents: write`；如上游改工作流，还需要相应工作流权限）
+- 需要时在 GitHub 上打开 `rrrrrede1/Tianguan13`，使用 **Sync fork** 手动同步
+- 不需要配置 `SYNC_TOKEN` 或任何 PAT
+- 镜像同步不会触发打包
 
 ### 2.3 手动构建
 
@@ -47,7 +46,7 @@ CT124 同步节点已停用，旧同步脚本已删除。0 差异镜像的同步
 - 验证改动：`ref` 填分支/提交，`release_tag` 留空，只下载 Artifact
 - 正式发布：`release_tag` 填 `idle-*`，生成 Release 与源码归档
 
-0 差异镜像同步和打包发布是两条独立链路，不会自动串联。
+参考镜像手动同步和打包发布是两条独立链路，不会自动串联。
 
 ---
 
@@ -157,7 +156,6 @@ bash tools/deploy.sh ../out/Idle13_Server
 ```
 .github/workflows/package-windows.yml         Idle Station 构建流水线（手动）
 .github/workflows/package-splurt-windows.yml  SPLURT 独立构建流水线（手动）
-.github/workflows/sync-zero-diff.yml          0 差异参考镜像同步（不触发构建）
 docs/BUILD.md                                 本文
 scripts/patch-lobby.ps1                       编译前的大厅补丁
 scripts/smoke-test.ps1                        启动验证脚本
